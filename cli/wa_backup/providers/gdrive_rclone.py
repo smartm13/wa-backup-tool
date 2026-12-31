@@ -10,8 +10,8 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from ..models import SpaceCheck
-from .base import StorageProvider
+from ..models import ShardInfo, SpaceCheck
+from .base import StorageProvider, StorageProviderError
 
 
 def is_rclone_installed() -> bool:
@@ -50,11 +50,15 @@ def run_interactive_rclone_setup(remote_name: str = "gdrive") -> bool:
     if not is_rclone_installed():
         raise RuntimeError("rclone is not installed. Run: pkg install rclone")
     print("\n--- rclone Google Drive Setup ---")
-    print("Recommended answers when prompted by rclone:")
+    print("IMPORTANT: Create your own free Google Cloud Desktop OAuth Client ID (takes ~3 min):")
+    print("  https://rclone.org/drive/#making-your-own-client-id")
+    print("  (rclone's shared client_id is being retired/rate-limited; use the SAME client_id on both phones!)")
+    print("\nRecommended answers when prompted by rclone:")
     print(f"  1) n (New remote) -> name: {remote_name}")
     print("  2) Storage: drive (Google Drive)")
-    print("  3) client_id / client_secret: paste yours (recommended) or press Enter for default")
-    print("  4) scope: 3 (drive.file - recommended) or 1 (full drive)")
+    print("  3) client_id / client_secret: paste YOUR Google Cloud Desktop OAuth credentials")
+    print("  4) scope: 1 (drive - REQUIRED if you want to browse existing Drive folders)")
+    print("            or 3 (drive.file - only sees folders created inside this tool with same client_id)")
     print("  5) Edit advanced config? -> n")
     print("  6) Use web browser to automatically authenticate? -> y")
     print("     (Open the http://127.0.0.1:53682/auth link in Chrome on your phone!)")
@@ -123,8 +127,25 @@ class GoogleDriveRcloneProvider(StorageProvider):
     def _run(self, args: list[str], capture: bool = True, check: bool = True) -> subprocess.CompletedProcess:
         cmd = ["rclone", *args]
         if capture:
-            return subprocess.run(cmd, capture_output=True, text=True, check=check)
-        return subprocess.run(cmd, check=check)
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if check and res.returncode != 0:
+                detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+                raise StorageProviderError(f"rclone {' '.join(args[:2])} failed: {detail}")
+            return res
+        res = subprocess.run(cmd, check=False)
+        if check and res.returncode != 0:
+            raise StorageProviderError(f"rclone {' '.join(args[:2])} failed with exit code {res.returncode}")
+        return res
+
+    @staticmethod
+    def _is_not_found_error(stderr: str) -> bool:
+        low = stderr.lower()
+        return (
+            "directory not found" in low
+            or "object not found" in low
+            or "file not found" in low
+            or "not found" in low
+        )
 
     def ensure_dir(self, remote_dir: str) -> None:
         if not remote_dir.strip("/"):
@@ -138,7 +159,12 @@ class GoogleDriveRcloneProvider(StorageProvider):
             check=False,
         )
         if res.returncode != 0:
-            return []
+            if self._is_not_found_error(res.stderr or ""):
+                return []
+            detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+            raise StorageProviderError(
+                f"Failed to list folders in {self._spec(remote_dir)} (check Google Drive login/network): {detail}"
+            )
         dirs = [line.strip().rstrip("/") for line in res.stdout.splitlines() if line.strip()]
         return sorted(dirs)
 
@@ -204,12 +230,16 @@ class GoogleDriveRcloneProvider(StorageProvider):
                 capture=True,
                 check=False,
             )
-            if res.returncode == 0 and res.stdout.strip():
-                remote_md5 = res.stdout.strip().split()[0].lower()
-                if remote_md5 != expected_md5.lower():
-                    raise RuntimeError(
-                        f"Google Drive MD5 mismatch for {remote_path}: expected {expected_md5}, got {remote_md5}"
-                    )
+            if res.returncode != 0 or not res.stdout.strip():
+                detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                raise StorageProviderError(
+                    f"Could not verify Google Drive MD5 for {remote_path}: {detail}"
+                )
+            remote_md5 = res.stdout.strip().split()[0].lower()
+            if remote_md5 != expected_md5.lower():
+                raise StorageProviderError(
+                    f"Google Drive MD5 mismatch for {remote_path}: expected {expected_md5}, got {remote_md5}"
+                )
 
     def download_file(
         self,
@@ -240,8 +270,54 @@ class GoogleDriveRcloneProvider(StorageProvider):
         cmd = ["rclone", "cat", self._spec(remote_path), *self._common_flags()]
         res = subprocess.run(cmd, capture_output=True, check=False)
         if res.returncode != 0:
-            return None
+            err_text = res.stderr.decode("utf-8", errors="replace") if res.stderr else ""
+            if self._is_not_found_error(err_text):
+                return None
+            raise StorageProviderError(
+                f"Failed to read {self._spec(remote_path)}: {err_text.strip() or f'exit {res.returncode}'}"
+            )
         return res.stdout
+
+    def verify_remote_shards(
+        self,
+        shards_dir: str,
+        shards: list[ShardInfo],
+    ) -> tuple[bool, list[str]]:
+        """Verify all shards exist on Google Drive with matching size and MD5 in one lsjson call."""
+        res = self._run(
+            ["lsjson", "--files-only", "--hash", self._spec(shards_dir), *self._common_flags()],
+            capture=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+            return False, [f"Could not list remote shards directory {shards_dir}: {detail}"]
+
+        try:
+            items = json.loads(res.stdout or "[]")
+        except Exception as exc:
+            return False, [f"Could not parse rclone lsjson output: {exc}"]
+
+        by_name = {item.get("Name", ""): item for item in items}
+        errors: list[str] = []
+        for s in shards:
+            meta = by_name.get(s.filename)
+            if not meta:
+                errors.append(f"Missing shard on remote: {s.filename}")
+                continue
+            remote_size = int(meta.get("Size", -1))
+            if s.tar_bytes and remote_size != s.tar_bytes:
+                errors.append(
+                    f"Remote size mismatch for {s.filename}: expected {s.tar_bytes}, got {remote_size}"
+                )
+                continue
+            hashes = meta.get("Hashes") or {}
+            remote_md5 = (hashes.get("md5") or hashes.get("MD5") or "").lower()
+            if s.md5 and remote_md5 and remote_md5 != s.md5.lower():
+                errors.append(
+                    f"Remote MD5 mismatch for {s.filename}: expected {s.md5}, got {remote_md5}"
+                )
+        return (len(errors) == 0), errors
 
     def check_space(self, remote_dir: str, required_bytes: int) -> SpaceCheck:
         res = self._run(

@@ -6,6 +6,7 @@ import hashlib
 import io
 import os
 import tarfile
+import uuid
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -13,6 +14,15 @@ from . import DEFAULT_SHARD_BYTES
 from .models import FileEntry, ShardInfo
 
 COPY_CHUNK_SIZE = 1024 * 1024  # 1 MiB streaming buffer
+
+
+class SourceFileMissingError(FileNotFoundError):
+    """Raised when a planned source file vanished between scan and shard packing."""
+
+    def __init__(self, rel_path: str, full_path: str):
+        self.rel_path = rel_path
+        self.full_path = full_path
+        super().__init__(f"Source file vanished after scan: {rel_path} ({full_path})")
 
 
 def _priority_sort_key(entry: FileEntry) -> tuple[int, str]:
@@ -153,7 +163,10 @@ def write_shard_tar(
             ) as tf:
                 for entry in shard_files:
                     full_path = src_root / Path(*entry.rel_path.split("/"))
-                    st = os.stat(full_path)
+                    try:
+                        st = os.stat(full_path)
+                    except FileNotFoundError:
+                        raise SourceFileMissingError(entry.rel_path, str(full_path))
                     actual_size = int(st.st_size)
                     actual_mtime_ns = int(st.st_mtime_ns)
 
@@ -180,7 +193,7 @@ def write_shard_tar(
         shard.sha256 = hash_writer.sha256_hex
         shard.md5 = hash_writer.md5_hex
         return shard
-    except Exception:
+    except BaseException:
         if tmp_path.exists():
             try:
                 tmp_path.unlink()
@@ -261,7 +274,9 @@ def extract_shard_tar(
                 continue
 
             sha = hashlib.sha256()
-            tmp_target = target.with_name(f".{target.name}.wa_tmp")
+            # Short fixed-length temp name avoids exceeding Android/Linux 255-byte NAME_MAX
+            # when extracting long UTF-8 filenames (e.g., Devanagari/CJK documents).
+            tmp_target = target.parent / f".wa_tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}"
             try:
                 with src, open(tmp_target, "wb", buffering=COPY_CHUNK_SIZE) as fout:
                     while True:
@@ -289,7 +304,7 @@ def extract_shard_tar(
                     except OSError:
                         pass
                 file_count += 1
-            except Exception:
+            except BaseException:
                 if tmp_target.exists():
                     try:
                         tmp_target.unlink()

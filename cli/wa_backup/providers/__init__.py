@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .base import StorageProvider
+from .base import StorageProvider, StorageProviderError
 from .gdrive_rclone import GoogleDriveRcloneProvider
 from .local import LocalFileSystemProvider
 
@@ -26,6 +26,7 @@ def build_provider(provider_type: str, config_json: str | dict[str, Any]) -> Sto
 
 __all__ = [
     "StorageProvider",
+    "StorageProviderError",
     "LocalFileSystemProvider",
     "GoogleDriveRcloneProvider",
     "build_provider",

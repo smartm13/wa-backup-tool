@@ -304,6 +304,23 @@ class JobStore:
                 (int(row["cnt"]), int(row["raw_sum"]), utc_now_iso(), job_id),
             )
 
+    def reset_shard_pending(self, job_id: str, shard_index: int) -> None:
+        """Reset a shard back to PENDING (e.g. if remote verification found it missing/corrupt)."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE job_shards SET status = 'PENDING' WHERE job_id = ? AND shard_index = ?",
+                (job_id, shard_index),
+            )
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(SUM(raw_bytes), 0) AS raw_sum "
+                "FROM job_shards WHERE job_id = ? AND status = 'DONE'",
+                (job_id,),
+            ).fetchone()
+            conn.execute(
+                "UPDATE jobs SET completed_shards = ?, transferred_bytes = ?, updated_at = ? WHERE job_id = ?",
+                (int(row["cnt"]), int(row["raw_sum"]), utc_now_iso(), job_id),
+            )
+
     def delete_job(self, job_id: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))

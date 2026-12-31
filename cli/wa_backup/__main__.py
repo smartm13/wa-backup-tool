@@ -62,7 +62,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # Default: launch full interactive console TUI
-    run_interactive_menu()
+    try:
+        run_interactive_menu()
+    except KeyboardInterrupt:
+        print("\nInterrupted. Exiting cleanly.")
+        return 130
     return 0
 
 

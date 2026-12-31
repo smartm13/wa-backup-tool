@@ -113,10 +113,16 @@ class ScanResult:
     estimated_tar_bytes: int
     breakdown: list[FolderBreakdown]
     latest_msgstore: Optional[MsgstoreInfo]
+    errors: list[str] = field(default_factory=list)
+    largest_file_bytes: int = 0
 
     @property
     def total_files(self) -> int:
         return len(self.files)
+
+    @property
+    def has_errors(self) -> bool:
+        return len(self.errors) > 0
 
 
 @dataclass
@@ -135,11 +141,13 @@ class BackupSummary:
     remote_folder: str  # Full provider path to the backup folder
     state: str  # COMPLETE | IN_PROGRESS | CORRUPT
     source_device: str = ""
+    whatsapp_variant: str = "com.whatsapp"
     completed_at: str = ""
     created_at: str = ""
     total_files: int = 0
     total_bytes: int = 0
     shard_count: int = 0
+    largest_shard_bytes: int = 0
     latest_msgstore_mtime: str = ""
     manifest_sha256: str = ""
 

@@ -142,7 +142,14 @@ class BackupOrchestrator:
         device_name: str,
         label: str = "",
         target_shard_bytes: int = DEFAULT_SHARD_BYTES,
+        allow_scan_errors: bool = False,
     ) -> JobRecord:
+        if scan.has_errors and not allow_scan_errors:
+            sample = "; ".join(scan.errors[:5])
+            raise RuntimeError(
+                f"Refusing to create a backup with {len(scan.errors)} unreadable path(s) "
+                f"(lossless guarantee violated): {sample}"
+            )
         shards, assigned_files = plan_shards(scan.files, target_shard_bytes=target_shard_bytes)
         backup_id = make_backup_id(device_name, label)
         remote_backup_path = provider.join(master_dir, backup_id)
@@ -305,7 +312,7 @@ class BackupOrchestrator:
 
                     self.store.mark_shard_done(job_id, shard, updated_files=shard_files)
 
-                # Finalize: write verified manifest.json, then atomic status.json LAST
+                # Finalize: actively verify EVERY shard on destination BEFORE writing manifest & status.json!
                 self.store.update_job_status(job_id, "VERIFYING")
                 if progress_cb:
                     progress_cb(
@@ -315,11 +322,23 @@ class BackupOrchestrator:
                             total_shards=total_shards,
                             completed_bytes=job.total_bytes,
                             total_bytes=job.total_bytes,
-                            message="Writing verified manifest.json and atomic status.json...",
+                            message="Verifying all shards on destination before marking COMPLETE...",
                         )
                     )
 
                 final_shards = [s for s, _ in self.store.get_shards(job_id)]
+                remote_ok, remote_errors = provider.verify_remote_shards(shards_remote_dir, final_shards)
+                if not remote_ok:
+                    # Reset any missing/mismatched shards to PENDING so Resume automatically repairs them
+                    for s in final_shards:
+                        if any(s.filename in err for err in remote_errors):
+                            self.store.reset_shard_pending(job_id, s.index)
+                    detail = "; ".join(remote_errors[:5])
+                    raise RuntimeError(
+                        f"Destination shard verification failed ({len(remote_errors)} issue(s)); "
+                        f"backup NOT marked COMPLETE: {detail}"
+                    )
+
                 final_files = self.store.get_all_files(job_id)
                 final_manifest = _build_manifest_dict(job, final_shards, final_files, extra)
                 manifest_bytes = json.dumps(final_manifest, indent=2, ensure_ascii=False).encode("utf-8")
@@ -337,6 +356,7 @@ class BackupOrchestrator:
                     "state": "COMPLETE",
                     "completed_at": utc_now_iso(),
                     "source_device": job.source_device,
+                    "whatsapp_variant": extra.get("variant", "com.whatsapp"),
                     "total_files": len(final_files),
                     "total_bytes": sum(f.size for f in final_files),
                     "shard_count": len(final_shards),

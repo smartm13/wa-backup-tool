@@ -23,7 +23,14 @@ CANDIDATE_WHATSAPP_PATHS: list[tuple[str, str]] = [
 ]
 
 DEFAULT_WHATSAPP_DEST = "/sdcard/Android/media/com.whatsapp/WhatsApp"
+DEFAULT_WHATSAPP_BUSINESS_DEST = "/sdcard/Android/media/com.whatsapp.w4b/WhatsApp Business"
 MSGSTORE_RE = re.compile(r"^msgstore.*\.db\.crypt\d+$", re.IGNORECASE)
+
+
+def default_dest_for_variant(variant: str) -> str:
+    if variant and "w4b" in variant.lower():
+        return DEFAULT_WHATSAPP_BUSINESS_DEST
+    return DEFAULT_WHATSAPP_DEST
 
 
 def detect_device_name() -> str:
@@ -90,12 +97,18 @@ def scan_whatsapp_folder(
 
     files: list[FileEntry] = []
     empty_dirs: list[str] = []
+    scan_errors: list[str] = []
     total_dirs = 0
     total_bytes = 0
+    largest_file_bytes = 0
     breakdown_map: dict[str, list[int]] = {}  # top_dir -> [file_count, total_bytes]
     latest_msgstore: Optional[MsgstoreInfo] = None
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    def _on_walk_error(exc: OSError) -> None:
+        bad_path = getattr(exc, "filename", None) or "<unknown>"
+        scan_errors.append(f"Directory unreadable: {bad_path} ({exc})")
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_on_walk_error):
         dirnames.sort()
         filenames.sort()
 
@@ -111,20 +124,23 @@ def scan_whatsapp_folder(
 
         for fname in filenames:
             full_path = os.path.join(dirpath, fname)
+            rel_file = f"{rel_dir_posix}/{fname}" if rel_dir_posix else fname
             try:
                 st = os.lstat(full_path)
-            except OSError:
+            except OSError as exc:
+                scan_errors.append(f"File unreadable: {rel_file} ({exc})")
                 continue
             # Skip symlinks / sockets / FIFOs; keep regular files only
             if not os.path.isfile(full_path) or os.path.islink(full_path):
                 continue
 
-            rel_file = f"{rel_dir_posix}/{fname}" if rel_dir_posix else fname
             size = int(st.st_size)
             mtime_ns = int(st.st_mtime_ns)
 
             files.append(FileEntry(rel_path=rel_file, size=size, mtime_ns=mtime_ns))
             total_bytes += size
+            if size > largest_file_bytes:
+                largest_file_bytes = size
 
             bucket = breakdown_map.setdefault(top_bucket, [0, 0])
             bucket[0] += 1
@@ -164,6 +180,8 @@ def scan_whatsapp_folder(
         estimated_tar_bytes=est_tar,
         breakdown=breakdown,
         latest_msgstore=latest_msgstore,
+        errors=scan_errors,
+        largest_file_bytes=largest_file_bytes,
     )
 
 

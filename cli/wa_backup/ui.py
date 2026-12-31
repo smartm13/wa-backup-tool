@@ -25,6 +25,7 @@ from .providers import (
     GoogleDriveRcloneProvider,
     LocalFileSystemProvider,
     StorageProvider,
+    StorageProviderError,
     build_provider,
 )
 from .providers.gdrive_rclone import (
@@ -35,11 +36,13 @@ from .providers.gdrive_rclone import (
 from .scanner import (
     DEFAULT_WHATSAPP_DEST,
     check_local_space,
+    default_dest_for_variant,
     detect_device_name,
     detect_whatsapp_folders,
     probe_write_access,
     scan_whatsapp_folder,
 )
+from .tar_engine import SourceFileMissingError
 
 # ANSI styling helpers (gracefully disabled when output is not a TTY)
 USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
@@ -137,6 +140,13 @@ def _make_progress_printer() -> callable:
             return
         last_draw[0] = now
 
+        if ev.phase in ("UPLOADING", "DOWNLOADING") and ev.message:
+            short_msg = ev.message[:92]
+            line = f"\r{cyan(ev.phase):11s} Shard {ev.shard_index}/{ev.total_shards} | {short_msg:<92s}"
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            return
+
         bar = render_progress_bar(ev.completed_bytes, ev.total_bytes, width=22)
         speed_str = f" | {format_bytes(ev.speed_bps)}/s" if ev.speed_bps > 0 else ""
         eta_str = ""
@@ -227,7 +237,14 @@ def browse_provider_folder(provider: StorageProvider, purpose: str = "Master Bac
             if sc.available_bytes is not None:
                 print(f"Free space here: {green(format_bytes(sc.available_bytes))}")
 
-        dirs = provider.list_dirs(current)
+        try:
+            dirs = provider.list_dirs(current)
+        except (StorageProviderError, OSError) as exc:
+            print(red(f"\n[ERROR] Could not list folders: {exc}"))
+            if provider.provider_type == "gdrive":
+                print(yellow("Tip: If your Google Drive token expired, run: rclone config reconnect <remote>:"))
+            return None
+
         if dirs:
             print("\nSubfolders:")
             for i, d in enumerate(dirs[:30], 1):
@@ -250,39 +267,42 @@ def browse_provider_folder(provider: StorageProvider, purpose: str = "Master Bac
         cmd = prompt("Enter number or action", "s")
         if cmd == "0":
             return None
-        if cmd.lower() == "s":
-            if provider.provider_type == "gdrive" and not current:
-                if confirm("Use a dedicated 'WhatsAppBackups' folder in My Drive root instead of root?", True):
-                    chosen = "WhatsAppBackups"
-                    provider.ensure_dir(chosen)
-                    return chosen
-            provider.ensure_dir(current)
-            return current
-        if cmd.lower() == "n":
-            name = prompt("New folder name", "WhatsAppBackups").strip("/\\ ")
-            if name:
-                target = provider.join(current, name)
-                provider.ensure_dir(target)
-                return target
-        elif cmd.lower() == "p":
-            typed = prompt("Enter folder path", current)
-            if typed:
-                typed = os.path.expanduser(typed) if provider.provider_type == "local" else typed.strip("/")
-                provider.ensure_dir(typed)
-                return typed
-        elif cmd == "..":
-            if provider.provider_type == "local":
-                current = str(Path(current).parent)
+        try:
+            if cmd.lower() == "s":
+                if provider.provider_type == "gdrive" and not current:
+                    if confirm("Use a dedicated 'WhatsAppBackups' folder in My Drive root instead of root?", True):
+                        chosen = "WhatsAppBackups"
+                        provider.ensure_dir(chosen)
+                        return chosen
+                provider.ensure_dir(current)
+                return current
+            if cmd.lower() == "n":
+                name = prompt("New folder name", "WhatsAppBackups").strip("/\\ ")
+                if name:
+                    target = provider.join(current, name)
+                    provider.ensure_dir(target)
+                    return target
+            elif cmd.lower() == "p":
+                typed = prompt("Enter folder path", current)
+                if typed:
+                    typed = os.path.expanduser(typed) if provider.provider_type == "local" else typed.strip("/")
+                    provider.ensure_dir(typed)
+                    return typed
+            elif cmd == "..":
+                if provider.provider_type == "local":
+                    current = str(Path(current).parent)
+                else:
+                    parts = current.strip("/").split("/")
+                    current = "/".join(parts[:-1]) if len(parts) > 1 else ""
             else:
-                parts = current.strip("/").split("/")
-                current = "/".join(parts[:-1]) if len(parts) > 1 else ""
-        else:
-            try:
-                num = int(cmd)
-                if 1 <= num <= len(dirs):
-                    current = provider.join(current, dirs[num - 1])
-            except ValueError:
-                print(yellow("Invalid selection."))
+                try:
+                    num = int(cmd)
+                    if 1 <= num <= len(dirs):
+                        current = provider.join(current, dirs[num - 1])
+                except ValueError:
+                    print(yellow("Invalid selection."))
+        except (StorageProviderError, OSError) as exc:
+            print(red(f"\n[ERROR] Folder operation failed: {exc}"))
 
 
 def _print_scan_summary(scan: ScanResult) -> None:
@@ -369,6 +389,20 @@ def flow_backup(store: JobStore) -> None:
         return
 
     _print_scan_summary(scan)
+    if scan.has_errors:
+        print(red(f"\n[BLOCKED] Scan encountered {len(scan.errors)} unreadable file(s)/folder(s):"))
+        for err in scan.errors[:10]:
+            print(red(f"  - {err}"))
+        if len(scan.errors) > 10:
+            print(red(f"  ... and {len(scan.errors) - 10} more"))
+        print(
+            yellow(
+                "\nRefusing to create a partial backup (lossless guarantee).\n"
+                "Fix permissions first (e.g., Android Settings -> Special app access -> All files access -> Termux)."
+            )
+        )
+        return
+
     if scan.total_files == 0:
         print(red("Source folder has 0 files. Nothing to back up."))
         return
@@ -385,22 +419,7 @@ def flow_backup(store: JobStore) -> None:
     if master_dir is None:
         return
 
-    # 4. Space check (Local FS exact check / Drive quota check + local scratch check)
-    sc = provider.check_space(master_dir, scan.estimated_tar_bytes)
-    _print_space_check(sc, label="Destination Space Check")
-    if not sc.sufficient:
-        if not confirm(red("Destination reports insufficient free space! Continue anyway?"), False):
-            return
-
-    if provider.provider_type != "local":
-        scratch_need = DEFAULT_SHARD_BYTES + 100 * 1024 * 1024
-        scratch_sc = check_local_space(str(store.db_path.parent), scratch_need)
-        _print_space_check(scratch_sc, label="Local Temp Scratch Space (1 shard at a time)")
-        if not scratch_sc.sufficient:
-            print(red("Not enough local temp space to buffer a single 200 MiB shard!"))
-            return
-
-    # 5. Label & create job
+    # 4. Label & shard size before checking scratch space (oversized videos determine max scratch)
     device_name = prompt("Source device name", detect_device_name())
     label = prompt("Optional backup label (e.g. 'before_reset')", "")
     shard_mb_str = prompt("Target shard size in MiB", "200")
@@ -408,6 +427,23 @@ def flow_backup(store: JobStore) -> None:
         shard_bytes = max(10, int(shard_mb_str)) * 1024 * 1024
     except ValueError:
         shard_bytes = DEFAULT_SHARD_BYTES
+
+    # 5. Space check (Local FS exact check / Drive quota check + worst-case local scratch check)
+    sc = provider.check_space(master_dir, scan.estimated_tar_bytes)
+    _print_space_check(sc, label="Destination Space Check")
+    if not sc.sufficient:
+        if not confirm(red("Destination reports insufficient free space! Continue anyway?"), False):
+            return
+
+    if provider.provider_type != "local":
+        max_single_shard = max(shard_bytes, scan.largest_file_bytes)
+        scratch_need = max_single_shard + 100 * 1024 * 1024
+        scratch_label = "Local Temp Scratch Space (largest single shard + 100 MiB buffer)"
+        scratch_sc = check_local_space(str(store.db_path.parent), scratch_need)
+        _print_space_check(scratch_sc, label=scratch_label)
+        if not scratch_sc.sufficient:
+            print(red("Not enough local temp space to buffer the largest shard!"))
+            return
 
     orch = BackupOrchestrator(store)
     job = orch.create_job(
@@ -422,14 +458,14 @@ def flow_backup(store: JobStore) -> None:
     print(
         f"\n{green('Created resumable backup job')} {bold(job.job_id)}\n"
         f"  Backup ID : {bold(job.backup_id)}\n"
-        f"  Shards    : {job.total_shards} (~{shard_bytes // (1024 * 1024)} MiB each)\n"
+        f"  Shards    : {job.total_shards} (~{shard_bytes // (1024 * 1024)} MiB target)\n"
         f"  Target    : {job.remote_backup_path}\n"
         f"  {dim('Press Ctrl+C anytime to pause cleanly — resume later from Job History.')}\n"
     )
 
     try:
         done_job = orch.run_job(job.job_id, provider=provider, progress_cb=_make_progress_printer())
-        print(f"\n\n{green(bold('BACKUP COMPLETE & VERIFIED!'))}")
+        print(f"\n\n{green(bold('BACKUP COMPLETE & DESTINATION VERIFIED!'))}")
         print(f"  Job ID     : {done_job.job_id}")
         print(f"  Backup ID  : {done_job.backup_id}")
         print(f"  Location   : {done_job.remote_backup_path}")
@@ -438,6 +474,14 @@ def flow_backup(store: JobStore) -> None:
         print(
             f"\n\n{yellow(bold('Backup PAUSED cleanly.'))} "
             f"Resume job {bold(job.job_id)} anytime from 'Job History & Resume'."
+        )
+    except SourceFileMissingError as exc:
+        print(f"\n\n{red(bold('Backup FAILED — Source file disappeared after scan:'))} {exc.rel_path}")
+        print(
+            yellow(
+                "WhatsApp or Android modified/deleted a file after the initial scan.\n"
+                "Please ensure WhatsApp is force-stopped and start a fresh Backup scan."
+            )
         )
     except Exception as exc:
         print(f"\n\n{red(bold('Backup FAILED:'))} {exc}")
@@ -455,7 +499,14 @@ def flow_restore(store: JobStore) -> None:
         return
 
     print(f"\nScanning {master_dir} for backups...")
-    backups = provider.list_backups(master_dir)
+    try:
+        backups = provider.list_backups(master_dir)
+    except (StorageProviderError, OSError) as exc:
+        print(red(f"\n[ERROR] Could not read backups from {master_dir}: {exc}"))
+        if provider.provider_type == "gdrive":
+            print(yellow("Tip: Check network or re-authenticate with: rclone config reconnect <remote>:"))
+        return
+
     if not backups:
         print(yellow("No WhatsApp backups found in that folder."))
         return
@@ -468,7 +519,7 @@ def flow_restore(store: JobStore) -> None:
         for i, b in enumerate(complete_backups, 1):
             print(
                 f"  {i}) {green(bold(b.backup_id))}\n"
-                f"     Device: {b.source_device or 'Unknown'} | "
+                f"     Device: {b.source_device or 'Unknown'} | Variant: {b.whatsapp_variant} | "
                 f"Size: {format_bytes(b.total_bytes)} | "
                 f"Files: {b.total_files:,} | Shards: {b.shard_count}\n"
                 f"     Completed: {b.completed_at or '-'} | "
@@ -494,9 +545,11 @@ def flow_restore(store: JobStore) -> None:
         print(red("Invalid selection."))
         return
 
+    target_wa_dest = default_dest_for_variant(chosen.whatsapp_variant)
+
     # Choose restore destination
     header("Choose Restore Destination")
-    print(f"  1) Direct to WhatsApp path: {bold(DEFAULT_WHATSAPP_DEST)}")
+    print(f"  1) Direct to WhatsApp path: {bold(target_wa_dest)}")
     print("  2) Custom local folder (choose or type any directory)")
     print("  3) Staging folder + Generate ADB Move Script (if you prefer manual ADB move)")
     print("  0) Cancel")
@@ -506,9 +559,10 @@ def flow_restore(store: JobStore) -> None:
 
     use_staging_adb = False
     dest_dir = ""
+    pending_existing_action = ""
 
     if dest_mode == "1":
-        dest_dir = DEFAULT_WHATSAPP_DEST
+        dest_dir = target_wa_dest
         print(f"\nProbing direct write access to {dest_dir} ...")
         ok, msg = probe_write_access(dest_dir)
         if ok:
@@ -516,44 +570,76 @@ def flow_restore(store: JobStore) -> None:
             existing = Path(dest_dir)
             if existing.is_dir() and any(existing.iterdir()):
                 print(yellow(f"\n  [!] Existing files found inside {dest_dir}!"))
-                if confirm("Safely rename existing folder to WhatsApp.bak_<timestamp> first?", True):
-                    bak_name = f"{dest_dir}.bak_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-                    existing.rename(bak_name)
-                    print(green(f"  Renamed old folder to: {bak_name}"))
-                elif not confirm("Merge/overwrite into existing folder?", False):
+                print(
+                    yellow(
+                        "      Note: Moving/keeping the old folder requires free space for BOTH copies.\n"
+                        "      On Android 13+, uninstalling WhatsApp can wipe files left inside Android/media/com.whatsapp/."
+                    )
+                )
+                print("      1) Move existing folder safely to /sdcard/Download/WhatsApp.bak_<timestamp>")
+                print("      2) Delete existing folder first (ONLY if already safely backed up!)")
+                print("      0) Cancel")
+                ex_choice = prompt("Choose how to handle existing WhatsApp folder", "1")
+                if ex_choice == "0":
+                    return
+                elif ex_choice == "1":
+                    pending_existing_action = "move_outside"
+                elif ex_choice == "2":
+                    if not confirm(red(f"PERMANENTLY delete existing {dest_dir} before restoring?"), False):
+                        return
+                    pending_existing_action = "delete"
+                else:
                     return
         else:
             print(red(f"  [BLOCKED] Direct write failed: {msg}"))
             print(yellow("  Falling back automatically to Staging Folder + ADB Move Script!"))
             use_staging_adb = True
             base_stage = "/sdcard/Download/wa-backup-staging" if Path("/sdcard/Download").is_dir() else str(Path.home() / "wa-backup-staging")
-            dest_dir = str(Path(base_stage) / chosen.backup_id / "WhatsApp")
+            dest_dir = str(Path(base_stage) / chosen.backup_id / Path(target_wa_dest).name)
 
     elif dest_mode == "2":
         local_browser = LocalFileSystemProvider()
         picked = browse_provider_folder(local_browser, purpose="Restore Destination Folder")
         if picked is None:
             return
-        dest_dir = str(Path(picked) / "WhatsApp") if not picked.rstrip("/\\").endswith("WhatsApp") else picked
+        folder_leaf = Path(target_wa_dest).name
+        dest_dir = str(Path(picked) / folder_leaf) if not picked.rstrip("/\\").endswith(folder_leaf) else picked
 
     elif dest_mode == "3":
         use_staging_adb = True
+        folder_leaf = Path(target_wa_dest).name
         default_stage = (
-            f"/sdcard/Download/wa-backup-staging/{chosen.backup_id}/WhatsApp"
+            f"/sdcard/Download/wa-backup-staging/{chosen.backup_id}/{folder_leaf}"
             if Path("/sdcard/Download").is_dir()
-            else str(Path.home() / "wa-backup-staging" / chosen.backup_id / "WhatsApp")
+            else str(Path.home() / "wa-backup-staging" / chosen.backup_id / folder_leaf)
         )
         dest_dir = prompt("Staging WhatsApp directory", default_stage)
     else:
         return
 
-    # Space check before restoring
-    scratch_extra = 300 * 1024 * 1024 if provider.provider_type != "local" else 50 * 1024 * 1024
+    # Space check BEFORE modifying/moving any existing folder!
+    if provider.provider_type != "local":
+        scratch_extra = max(DEFAULT_SHARD_BYTES, chosen.largest_shard_bytes) + 100 * 1024 * 1024
+    else:
+        scratch_extra = 50 * 1024 * 1024
+
     sc = check_local_space(dest_dir, chosen.total_bytes + scratch_extra)
-    _print_space_check(sc, label="Restore Destination Space Check")
+    _print_space_check(sc, label="Restore Destination Space Check (files + largest shard scratch)")
     if not sc.sufficient:
-        if not confirm(red("Destination reports insufficient free space! Continue anyway?"), False):
+        if pending_existing_action == "delete":
+            print(yellow("  (Note: Deleting the existing folder below may free enough space.)"))
+        if not confirm(red("Destination currently reports insufficient free space! Continue anyway?"), False):
             return
+
+    # Now execute any confirmed existing-folder action
+    if pending_existing_action == "move_outside":
+        bak_parent = Path("/sdcard/Download") if Path("/sdcard/Download").is_dir() else Path(dest_dir).parent
+        bak_target = bak_parent / f"WhatsApp.bak_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        shutil.move(dest_dir, str(bak_target))
+        print(green(f"  Moved old folder safely to: {bak_target}"))
+    elif pending_existing_action == "delete":
+        shutil.rmtree(dest_dir)
+        print(yellow(f"  Deleted old folder: {dest_dir}"))
 
     orch = RestoreOrchestrator(store)
     try:
@@ -563,6 +649,7 @@ def flow_restore(store: JobStore) -> None:
             master_dir=master_dir,
             local_dest_dir=dest_dir,
             use_staging_adb=use_staging_adb,
+            final_whatsapp_dest=target_wa_dest,
         )
     except Exception as exc:
         print(red(f"Could not initialize restore job: {exc}"))
@@ -586,11 +673,11 @@ def flow_restore(store: JobStore) -> None:
         )
         if use_staging_adb:
             script_path = report.get("adb_script_path", "")
-            print(f"\n{yellow(bold('ADB Move Commands (also saved to ' + script_path + '):'))}\n")
+            print(f"\n{yellow(bold('ADB Move Commands (run from your PC terminal; also saved on phone at ' + script_path + '):'))}\n")
             print(
                 generate_adb_move_script(
                     staging_whatsapp_dir=done_job.local_path,
-                    final_whatsapp_dir=DEFAULT_WHATSAPP_DEST,
+                    final_whatsapp_dir=target_wa_dest,
                     expected_file_count=done_job.total_files,
                 )
             )
@@ -649,17 +736,33 @@ def flow_jobs(store: JobStore) -> None:
                         BackupOrchestrator(store).run_job(
                             job.job_id, provider=provider, progress_cb=_make_progress_printer()
                         )
-                        print(f"\n\n{green(bold('RESUMED BACKUP COMPLETED & VERIFIED!'))}")
+                        print(f"\n\n{green(bold('RESUMED BACKUP COMPLETED & DESTINATION VERIFIED!'))}")
                     else:
-                        _, report = RestoreOrchestrator(store).run_job(
+                        done_job, report = RestoreOrchestrator(store).run_job(
                             job.job_id, provider=provider, progress_cb=_make_progress_printer()
                         )
                         print(
                             f"\n\n{green(bold('RESUMED RESTORE COMPLETED & VERIFIED!'))} "
                             f"({report['verified_files']:,} files)"
                         )
+                        extra = json.loads(done_job.extra_json or "{}")
+                        if extra.get("use_staging_adb"):
+                            script_path = report.get("adb_script_path", "")
+                            print(
+                                f"\n{yellow(bold('ADB Move Commands (run from your PC terminal; also saved on phone at ' + script_path + '):'))}\n"
+                            )
+                            print(
+                                generate_adb_move_script(
+                                    staging_whatsapp_dir=done_job.local_path,
+                                    final_whatsapp_dir=extra.get("final_whatsapp_dest", DEFAULT_WHATSAPP_DEST),
+                                    expected_file_count=done_job.total_files,
+                                )
+                            )
                 except KeyboardInterrupt:
                     print(f"\n\n{yellow('Job paused cleanly again.')}")
+                except SourceFileMissingError as exc:
+                    print(f"\n\n{red(f'Resume blocked — source file vanished after initial scan: {exc.rel_path}')}")
+                    print(yellow("Start a fresh Backup scan after ensuring WhatsApp is force-stopped."))
                 except Exception as exc:
                     print(f"\n\n{red(f'Resume failed: {exc}')}")
         else:

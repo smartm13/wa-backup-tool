@@ -27,7 +27,8 @@ A backup produced by either tool can be verified and restored by the other.
    - PAX format (`tarfile.PAX_FORMAT`) preserves arbitrary UTF-8 / emoji filenames, long paths (>100 chars), large files (>8 GiB), and sub-second `mtime`.
 2. **Sharding (~200 MiB target per shard)**
    - Avoids Google Drive's ~2–3 writes/sec file creation rate limit when backing up 50,000+ small media files.
-   - Enables shard-level AND byte-level resumption with only ~200 MiB temporary scratch disk space.
+   - Enables **shard-level resumption** in the Termux `rclone` CLI (completed shards are skipped; at most the single active shard is retried on interruption) and **byte-level resumable upload sessions** in the Phase 2 native Android Drive API client.
+   - Temp scratch space required for remote providers is `max(target_shard_bytes, largest_single_file_bytes) + 100 MiB` (only one shard buffered at a time).
    - Files larger than the target shard size are placed into their own single-file shard (never split across TAR members).
 3. **Priority Ordering**
    - `Databases/` and `Backups/` files are always packed into the earliest shard(s) first, followed by remaining paths sorted lexicographically (POSIX `/` separators).

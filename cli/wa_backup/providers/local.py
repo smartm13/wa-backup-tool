@@ -7,9 +7,10 @@ import shutil
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from ..models import SpaceCheck
+from ..models import ShardInfo, SpaceCheck
 from ..scanner import check_local_space
-from .base import StorageProvider
+from ..tar_engine import compute_file_hashes
+from .base import StorageProvider, StorageProviderError
 
 COPY_BUF = 1024 * 1024
 
@@ -113,3 +114,29 @@ class LocalFileSystemProvider(StorageProvider):
 
     def check_space(self, remote_dir: str, required_bytes: int) -> SpaceCheck:
         return check_local_space(remote_dir, required_bytes)
+
+    def verify_remote_shards(
+        self,
+        shards_dir: str,
+        shards: list[ShardInfo],
+    ) -> tuple[bool, list[str]]:
+        errors: list[str] = []
+        base = Path(shards_dir)
+        for s in shards:
+            p = base / s.filename
+            if not p.is_file():
+                errors.append(f"Missing shard on destination: {s.filename}")
+                continue
+            actual_size = p.stat().st_size
+            if s.tar_bytes and actual_size != s.tar_bytes:
+                errors.append(
+                    f"Shard size mismatch for {s.filename}: expected {s.tar_bytes}, got {actual_size}"
+                )
+                continue
+            if s.sha256:
+                actual_sha, _, _ = compute_file_hashes(p)
+                if actual_sha.lower() != s.sha256.lower():
+                    errors.append(
+                        f"Shard SHA-256 mismatch for {s.filename}: expected {s.sha256}, got {actual_sha}"
+                    )
+        return (len(errors) == 0), errors

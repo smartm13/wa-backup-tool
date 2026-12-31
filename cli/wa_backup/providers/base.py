@@ -7,7 +7,11 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from ..models import BackupSummary, SpaceCheck
+from ..models import BackupSummary, ShardInfo, SpaceCheck
+
+
+class StorageProviderError(RuntimeError):
+    """Raised when a storage backend fails due to auth, network, quota, or I/O errors."""
 
 
 class StorageProvider(ABC):
@@ -69,6 +73,17 @@ class StorageProvider(ABC):
     def check_space(self, remote_dir: str, required_bytes: int) -> SpaceCheck:
         """Inspect available free space at remote_dir vs required_bytes."""
 
+    @abstractmethod
+    def verify_remote_shards(
+        self,
+        shards_dir: str,
+        shards: list[ShardInfo],
+    ) -> tuple[bool, list[str]]:
+        """Verify every shard exists in shards_dir with exact expected size (and MD5 when available).
+
+        Returns (all_ok, list_of_error_messages).
+        """
+
     def direct_local_path(self, remote_path: str) -> Optional[Path]:
         """If this provider writes directly to local disk, return its Path to avoid double copying."""
         return None
@@ -84,32 +99,35 @@ class StorageProvider(ABC):
         return json.loads(raw.decode("utf-8"))
 
     def list_backups(self, master_dir: str) -> list[BackupSummary]:
-        """Scan master_dir for WA backup folders and classify COMPLETE vs IN_PROGRESS."""
+        """Scan master_dir for WA backup folders and classify COMPLETE vs IN_PROGRESS.
+
+        Propagates StorageProviderError (e.g., expired OAuth token or network failure)
+        rather than silently pretending no backups exist.
+        """
         backups: list[BackupSummary] = []
-        try:
-            subdirs = self.list_dirs(master_dir)
-        except Exception:
-            return []
+        subdirs = self.list_dirs(master_dir)
 
         for name in sorted(subdirs, reverse=True):
             folder = self.join(master_dir, name)
-            status_doc = None
-            manifest_doc = None
-            try:
-                status_doc = self.read_json(self.join(folder, "status.json"))
-            except Exception:
-                status_doc = None
-            try:
-                manifest_doc = self.read_json(self.join(folder, "manifest.json"))
-            except Exception:
-                manifest_doc = None
+            status_doc = self.read_json(self.join(folder, "status.json"))
+            manifest_doc = self.read_json(self.join(folder, "manifest.json"))
 
             if status_doc is None and manifest_doc is None:
-                # Ignore unrelated folders inside master_dir
                 continue
 
+            variant = (
+                (status_doc or {}).get("whatsapp_variant")
+                or (manifest_doc or {}).get("whatsapp_variant")
+                or "com.whatsapp"
+            )
+            largest_shard = 0
+            if manifest_doc:
+                for s in manifest_doc.get("shards", []):
+                    sz = int(s.get("tar_bytes") or s.get("raw_bytes") or 0)
+                    if sz > largest_shard:
+                        largest_shard = sz
+
             if status_doc and status_doc.get("state") == "COMPLETE":
-                # Cross-check with manifest if available
                 state = "COMPLETE"
                 if manifest_doc:
                     if (
@@ -123,11 +141,13 @@ class StorageProvider(ABC):
                         remote_folder=folder,
                         state=state,
                         source_device=status_doc.get("source_device", ""),
+                        whatsapp_variant=variant,
                         completed_at=status_doc.get("completed_at", ""),
                         created_at=(manifest_doc or {}).get("created_at", ""),
                         total_files=int(status_doc.get("total_files", 0)),
                         total_bytes=int(status_doc.get("total_bytes", 0)),
                         shard_count=int(status_doc.get("shard_count", 0)),
+                        largest_shard_bytes=largest_shard,
                         latest_msgstore_mtime=status_doc.get("latest_msgstore_mtime", ""),
                         manifest_sha256=status_doc.get("manifest_sha256", ""),
                     )
@@ -140,10 +160,12 @@ class StorageProvider(ABC):
                         remote_folder=folder,
                         state="IN_PROGRESS",
                         source_device=manifest_doc.get("source_device", ""),
+                        whatsapp_variant=variant,
                         created_at=manifest_doc.get("created_at", ""),
                         total_files=int(manifest_doc.get("total_files", 0)),
                         total_bytes=int(manifest_doc.get("total_bytes", 0)),
                         shard_count=len(manifest_doc.get("shards", [])),
+                        largest_shard_bytes=largest_shard,
                         latest_msgstore_mtime=msg.get("mtime_iso", ""),
                     )
                 )
@@ -153,6 +175,7 @@ class StorageProvider(ABC):
                         backup_id=name,
                         remote_folder=folder,
                         state="IN_PROGRESS",
+                        whatsapp_variant=variant,
                     )
                 )
         return backups
