@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wa-backup-tool"
+version = "0.1.0"
+description = "Lossless, resumable WhatsApp local folder backup & migration CLI (Termux / Linux / macOS)"
+readme = "../README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = []
+
+[project.scripts]
+wa-backup = "wa_backup.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["wa_backup*"]
