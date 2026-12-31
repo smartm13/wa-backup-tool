@@ -7,7 +7,7 @@ import sys
 
 from . import __version__
 from .db import JobStore
-from .models import format_bytes
+from .models import format_bytes, format_local_timestamp
 from .scanner import detect_whatsapp_folders, scan_whatsapp_folder
 from .ui import run_interactive_menu
 
@@ -41,7 +41,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Raw size     : {format_bytes(res.total_bytes)}")
         print(f"Est TAR size : {format_bytes(res.estimated_tar_bytes)}")
         if res.latest_msgstore:
-            print(f"Latest DB    : {res.latest_msgstore.rel_path} ({res.latest_msgstore.mtime_iso})")
+            print(
+                f"Latest DB    : {res.latest_msgstore.rel_path} "
+                f"({format_local_timestamp(res.latest_msgstore.mtime_iso)})"
+            )
         for b in res.breakdown:
             print(f"  - {b.name:<20s} {b.file_count:>7,} files  {format_bytes(b.total_bytes)}")
         return 0

@@ -5,11 +5,13 @@ from __future__ import annotations
 import subprocess
 import tempfile
 import unittest
+from datetime import timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 from wa_backup.adaptive import AdaptiveController, is_rate_limit_message
 from wa_backup.engine import JobProgressEvent
+from wa_backup.models import format_local_timestamp
 from wa_backup.ui import format_progress_line
 from wa_backup.updater import UpdateInfo, apply_update, check_for_update
 
@@ -187,6 +189,19 @@ class TestUpdaterAndTicker(unittest.TestCase):
             ok, msg = apply_update(info)
         self.assertFalse(ok)
         self.assertIn("uncommitted", msg.lower())
+
+    def test_format_local_timestamp_converts_utc_to_local(self) -> None:
+        ist = timezone(timedelta(hours=5, minutes=30), name="IST")
+        self.assertEqual(
+            format_local_timestamp("2026-12-31T18:53:26+00:00", target_tz=ist),
+            "2027-01-01 00:23:26 IST",
+        )
+        self.assertEqual(
+            format_local_timestamp("2026-12-31T17:57:22Z", target_tz=ist),
+            "2026-12-31 23:27:22 IST",
+        )
+        self.assertEqual(format_local_timestamp(""), "-")
+        self.assertEqual(format_local_timestamp("not-a-date"), "not-a-date")
 
 
 if __name__ == "__main__":

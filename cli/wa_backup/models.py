@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
+from datetime import datetime, timezone, tzinfo
 from typing import Any, Optional
 
 
@@ -185,3 +186,21 @@ def format_bytes(num_bytes: int | float) -> str:
             return f"{value:.2f} {unit}"
         value /= 1024.0
     return f"{value:.2f} TiB"
+
+
+def format_local_timestamp(iso_str: str, target_tz: Optional[tzinfo] = None) -> str:
+    """Convert a stored ISO-8601 UTC timestamp string into local human-readable time for display."""
+    if not iso_str:
+        return "-"
+    try:
+        cleaned = iso_str.strip()
+        if cleaned.endswith("Z"):
+            cleaned = cleaned[:-1] + "+00:00"
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local_dt = dt.astimezone(target_tz) if target_tz is not None else dt.astimezone()
+        tz_label = local_dt.tzname() or local_dt.strftime("%z")
+        return f"{local_dt.strftime('%Y-%m-%d %H:%M:%S')} {tz_label}".strip()
+    except Exception:
+        return iso_str

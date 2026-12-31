@@ -21,7 +21,15 @@ from .engine import (
     choose_worker_count,
     verify_restored_files,
 )
-from .models import BackupSummary, FileEntry, JobRecord, ScanResult, SpaceCheck, format_bytes
+from .models import (
+    BackupSummary,
+    FileEntry,
+    JobRecord,
+    ScanResult,
+    SpaceCheck,
+    format_bytes,
+    format_local_timestamp,
+)
 from .providers import (
     GoogleDriveRcloneProvider,
     LocalFileSystemProvider,
@@ -352,7 +360,7 @@ def _print_scan_summary(scan: ScanResult) -> None:
         color = green if age_hrs < 6 else yellow
         print(
             f"\n  Latest Local DB   : {color(scan.latest_msgstore.rel_path)} "
-            f"({format_bytes(scan.latest_msgstore.size)}, {scan.latest_msgstore.mtime_iso} — {age_str})"
+            f"({format_bytes(scan.latest_msgstore.size)}, {format_local_timestamp(scan.latest_msgstore.mtime_iso)} — {age_str})"
         )
         if age_hrs >= 6:
             print(
@@ -558,8 +566,8 @@ def flow_restore(store: JobStore) -> None:
                 f"     Device: {b.source_device or 'Unknown'} | Variant: {b.whatsapp_variant} | "
                 f"Size: {format_bytes(b.total_bytes)} | "
                 f"Files: {b.total_files:,} | Shards: {b.shard_count}\n"
-                f"     Completed: {b.completed_at or '-'} | "
-                f"DB Date: {b.latest_msgstore_mtime or '-'}"
+                f"     Completed: {format_local_timestamp(b.completed_at)} | "
+                f"DB Date: {format_local_timestamp(b.latest_msgstore_mtime)}"
             )
     else:
         print(yellow("  (No COMPLETE backups found yet.)"))
@@ -762,7 +770,10 @@ def flow_jobs(store: JobStore) -> None:
         print(f"\nJob {bold(job.job_id)} ({job.job_type}) — Status: {bold(job.status)}")
         print(f"  Local path  : {job.local_path}")
         print(f"  Remote path : {job.remote_backup_path}")
-        print(f"  Created     : {job.created_at}  |  Updated: {job.updated_at}")
+        print(
+            f"  Created     : {format_local_timestamp(job.created_at)}  |  "
+            f"Updated: {format_local_timestamp(job.updated_at)}"
+        )
 
         if job.status != "COMPLETED":
             if confirm("Resume this incomplete job now?", True):
