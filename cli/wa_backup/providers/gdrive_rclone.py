@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -79,7 +80,7 @@ class GoogleDriveRcloneProvider(StorageProvider):
     def __init__(
         self,
         remote_name: str,
-        chunk_size: str = "16M",
+        chunk_size: str = "64M",
         retries: int = 5,
         low_level_retries: int = 10,
     ):
@@ -87,6 +88,18 @@ class GoogleDriveRcloneProvider(StorageProvider):
         self.chunk_size = chunk_size
         self.retries = retries
         self.low_level_retries = low_level_retries
+        self._proc_lock = threading.Lock()
+        self._active_procs: set[subprocess.Popen] = set()
+
+    def terminate_active_transfers(self) -> None:
+        """Terminate any in-flight rclone subprocesses promptly on user pause/cancel."""
+        with self._proc_lock:
+            procs = list(self._active_procs)
+        for p in procs:
+            try:
+                p.terminate()
+            except OSError:
+                pass
 
     @property
     def display_name(self) -> str:
@@ -197,21 +210,27 @@ class GoogleDriveRcloneProvider(StorageProvider):
             text=True,
             bufsize=1,
         )
+        with self._proc_lock:
+            self._active_procs.add(proc)
         last_lines: list[str] = []
-        assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            line = raw_line.strip()
-            if not line:
-                continue
-            last_lines.append(line)
-            if len(last_lines) > 20:
-                last_lines.pop(0)
-            if progress_cb and ("%" in line or "Transferred:" in line or "/s" in line):
-                progress_cb(line)
-        rc = proc.wait()
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                last_lines.append(line)
+                if len(last_lines) > 20:
+                    last_lines.pop(0)
+                if progress_cb and ("%" in line or "Transferred:" in line or "/s" in line):
+                    progress_cb(line)
+            rc = proc.wait()
+        finally:
+            with self._proc_lock:
+                self._active_procs.discard(proc)
         if rc != 0:
             tail = "\n".join(last_lines[-8:])
-            raise RuntimeError(f"rclone failed (exit {rc}):\n{tail}")
+            raise StorageProviderError(f"rclone failed (exit {rc}):\n{tail}")
 
     def upload_file(
         self,

@@ -15,9 +15,13 @@ def build_provider(provider_type: str, config_json: str | dict[str, Any]) -> Sto
     if provider_type == "local":
         return LocalFileSystemProvider(root_hint=cfg.get("root_hint", ""))
     if provider_type == "gdrive":
+        # Upgrade legacy 16M chunk default to 64M on resume for better Wi-Fi throughput
+        chunk_size = cfg.get("chunk_size", "64M")
+        if chunk_size == "16M":
+            chunk_size = "64M"
         return GoogleDriveRcloneProvider(
             remote_name=cfg["remote_name"],
-            chunk_size=cfg.get("chunk_size", "16M"),
+            chunk_size=chunk_size,
             retries=int(cfg.get("retries", 5)),
             low_level_retries=int(cfg.get("low_level_retries", 10)),
         )

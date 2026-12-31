@@ -18,6 +18,7 @@ from .engine import (
     BackupOrchestrator,
     JobProgressEvent,
     RestoreOrchestrator,
+    choose_worker_count,
     verify_restored_files,
 )
 from .models import BackupSummary, FileEntry, JobRecord, ScanResult, SpaceCheck, format_bytes
@@ -136,7 +137,7 @@ def _make_progress_printer() -> callable:
 
     def _cb(ev: JobProgressEvent) -> None:
         now = time.monotonic()
-        if ev.phase in ("PACKING", "EXTRACTING") and (now - last_draw[0]) < 0.25:
+        if ev.phase in ("PACKING", "EXTRACTING", "PIPELINE") and (now - last_draw[0]) < 0.25:
             return
         last_draw[0] = now
 
@@ -147,7 +148,7 @@ def _make_progress_printer() -> callable:
             sys.stdout.flush()
             return
 
-        bar = render_progress_bar(ev.completed_bytes, ev.total_bytes, width=22)
+        bar = render_progress_bar(ev.completed_bytes, ev.total_bytes, width=18)
         speed_str = f" | {format_bytes(ev.speed_bps)}/s" if ev.speed_bps > 0 else ""
         eta_str = ""
         if ev.speed_bps > 0 and ev.total_bytes > ev.completed_bytes:
@@ -155,6 +156,17 @@ def _make_progress_printer() -> callable:
             mins, secs = divmod(rem_s, 60)
             hrs, mins = divmod(mins, 60)
             eta_str = f" | ETA {hrs}h{mins:02d}m" if hrs else f" | ETA {mins}m{secs:02d}s"
+
+        if ev.phase == "PIPELINE":
+            status_tail = f" | {ev.message[:46]}" if ev.message else ""
+            line = (
+                f"\r{cyan('PARALLEL'):11s} Done {ev.shard_index}/{ev.total_shards} "
+                f"{bar} {format_bytes(ev.completed_bytes)}/{format_bytes(ev.total_bytes)}"
+                f"{speed_str}{eta_str}{status_tail}   "
+            )
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            return
 
         line = (
             f"\r{cyan(ev.phase):11s} Shard {ev.shard_index}/{ev.total_shards} "
@@ -455,10 +467,17 @@ def flow_backup(store: JobStore) -> None:
         target_shard_bytes=shard_bytes,
     )
 
+    workers = choose_worker_count(provider, orch.scratch_root, max(shard_bytes, scan.largest_file_bytes))
+    pipe_note = (
+        f"  Pipeline  : {workers} concurrent uploads + background packing (64M chunks)\n"
+        if workers > 1
+        else ""
+    )
     print(
         f"\n{green('Created resumable backup job')} {bold(job.job_id)}\n"
         f"  Backup ID : {bold(job.backup_id)}\n"
         f"  Shards    : {job.total_shards} (~{shard_bytes // (1024 * 1024)} MiB target)\n"
+        f"{pipe_note}"
         f"  Target    : {job.remote_backup_path}\n"
         f"  {dim('Press Ctrl+C anytime to pause cleanly — resume later from Job History.')}\n"
     )

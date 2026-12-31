@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import queue
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -25,13 +27,38 @@ from .models import (
     ShardInfo,
 )
 from .providers import StorageProvider, build_provider
-from .scanner import DEFAULT_WHATSAPP_DEST, slugify_device
+from .scanner import DEFAULT_WHATSAPP_DEST, check_local_space, slugify_device
 from .tar_engine import (
     compute_file_hashes,
     extract_shard_tar,
     plan_shards,
     write_shard_tar,
 )
+
+DEFAULT_REMOTE_WORKERS = 3
+
+
+def choose_worker_count(
+    provider: StorageProvider,
+    scratch_root: Path,
+    max_shard_bytes: int,
+    requested: Optional[int] = None,
+) -> int:
+    """Pick safe parallel transfer concurrency based on provider type and available scratch space."""
+    if provider.direct_local_path("") is not None:
+        return 1
+    target = DEFAULT_REMOTE_WORKERS if requested is None else max(1, min(6, int(requested)))
+    if target <= 1:
+        return 1
+    sc = check_local_space(str(scratch_root), 1)
+    if sc.available_bytes is None:
+        return target
+    unit = max(max_shard_bytes, 64 * 1024 * 1024)
+    headroom = 200 * 1024 * 1024
+    for w in range(target, 0, -1):
+        if (w + 1) * unit + headroom <= sc.available_bytes:
+            return w
+    return 1
 
 
 class TermuxWakeLock:
@@ -191,6 +218,7 @@ class BackupOrchestrator:
         job_id: str,
         provider: Optional[StorageProvider] = None,
         progress_cb: Optional[ProgressCallback] = None,
+        max_workers: Optional[int] = None,
     ) -> JobRecord:
         job = self.store.get_job(job_id)
         if not job:
@@ -203,6 +231,9 @@ class BackupOrchestrator:
         total_shards = len(shards_with_status)
         job_scratch = self.scratch_root / job_id
         shards_remote_dir = provider.join(job.remote_backup_path, "shards")
+
+        max_shard_raw = max((s.raw_bytes for s, _ in shards_with_status), default=DEFAULT_SHARD_BYTES)
+        workers = choose_worker_count(provider, self.scratch_root, max_shard_raw, requested=max_workers)
 
         self.store.update_job_status(job_id, "RUNNING")
         start_time = time.monotonic()
@@ -227,90 +258,101 @@ class BackupOrchestrator:
                         init_manifest,
                     )
 
-                for shard, status in shards_with_status:
-                    if status == "DONE":
-                        if progress_cb:
-                            progress_cb(
-                                JobProgressEvent(
-                                    phase="SKIP",
-                                    shard_index=shard.index + 1,
-                                    total_shards=total_shards,
-                                    completed_bytes=already_done_bytes + session_bytes,
-                                    total_bytes=job.total_bytes,
-                                    message=f"Skipping already completed {shard.filename}",
-                                )
-                            )
-                        continue
-
-                    shard_files = self.store.get_files_for_shard(job_id, shard.index)
-                    remote_shard_path = provider.join(shards_remote_dir, shard.filename)
-                    direct_dest = provider.direct_local_path(remote_shard_path)
-
-                    if direct_dest is not None:
-                        tar_dest = direct_dest
-                        cleanup_after = False
-                    else:
-                        job_scratch.mkdir(parents=True, exist_ok=True)
-                        tar_dest = job_scratch / shard.filename
-                        cleanup_after = True
-
-                    shard_bytes_read = 0
-
-                    def _on_pack_bytes(n: int) -> None:
-                        nonlocal shard_bytes_read, session_bytes
-                        shard_bytes_read += n
-                        session_bytes += n
-                        if progress_cb:
-                            elapsed = max(0.001, time.monotonic() - start_time)
-                            progress_cb(
-                                JobProgressEvent(
-                                    phase="PACKING",
-                                    shard_index=shard.index + 1,
-                                    total_shards=total_shards,
-                                    completed_bytes=already_done_bytes + session_bytes,
-                                    total_bytes=job.total_bytes,
-                                    message=f"Packing {shard.filename} ({shard.file_count} files)",
-                                    speed_bps=session_bytes / elapsed,
-                                )
-                            )
-
-                    write_shard_tar(
-                        source_root=job.local_path,
-                        shard=shard,
-                        shard_files=shard_files,
-                        dest_tar_path=tar_dest,
-                        byte_progress_cb=_on_pack_bytes,
+                if workers > 1 and provider.direct_local_path("") is None:
+                    self._run_parallel_upload(
+                        job=job,
+                        provider=provider,
+                        shards_with_status=shards_with_status,
+                        shards_remote_dir=shards_remote_dir,
+                        job_scratch=job_scratch,
+                        workers=workers,
+                        already_done_bytes=already_done_bytes,
+                        start_time=start_time,
+                        progress_cb=progress_cb,
                     )
-
-                    if not direct_dest:
-                        def _on_upload_line(line: str) -> None:
+                else:
+                    for shard, status in shards_with_status:
+                        if status == "DONE":
                             if progress_cb:
-                                elapsed = max(0.001, time.monotonic() - start_time)
                                 progress_cb(
                                     JobProgressEvent(
-                                        phase="UPLOADING",
+                                        phase="SKIP",
                                         shard_index=shard.index + 1,
                                         total_shards=total_shards,
                                         completed_bytes=already_done_bytes + session_bytes,
                                         total_bytes=job.total_bytes,
-                                        message=f"Uploading {shard.filename}: {line}",
+                                        message=f"Skipping already completed {shard.filename}",
+                                    )
+                                )
+                            continue
+
+                        shard_files = self.store.get_files_for_shard(job_id, shard.index)
+                        remote_shard_path = provider.join(shards_remote_dir, shard.filename)
+                        direct_dest = provider.direct_local_path(remote_shard_path)
+
+                        if direct_dest is not None:
+                            tar_dest = direct_dest
+                            cleanup_after = False
+                        else:
+                            job_scratch.mkdir(parents=True, exist_ok=True)
+                            tar_dest = job_scratch / shard.filename
+                            cleanup_after = True
+
+                        def _on_pack_bytes(n: int) -> None:
+                            nonlocal session_bytes
+                            session_bytes += n
+                            if progress_cb:
+                                elapsed = max(0.001, time.monotonic() - start_time)
+                                progress_cb(
+                                    JobProgressEvent(
+                                        phase="PACKING",
+                                        shard_index=shard.index + 1,
+                                        total_shards=total_shards,
+                                        completed_bytes=already_done_bytes + session_bytes,
+                                        total_bytes=job.total_bytes,
+                                        message=f"Packing {shard.filename} ({shard.file_count} files)",
                                         speed_bps=session_bytes / elapsed,
                                     )
                                 )
 
-                        provider.upload_file(
-                            local_path=tar_dest,
-                            remote_path=remote_shard_path,
-                            expected_md5=shard.md5,
-                            progress_cb=_on_upload_line,
+                        write_shard_tar(
+                            source_root=job.local_path,
+                            shard=shard,
+                            shard_files=shard_files,
+                            dest_tar_path=tar_dest,
+                            byte_progress_cb=_on_pack_bytes,
                         )
-                        if cleanup_after and tar_dest.exists():
-                            try:
-                                tar_dest.unlink()
-                            except OSError:
-                                pass
 
-                    self.store.mark_shard_done(job_id, shard, updated_files=shard_files)
+                        if not direct_dest:
+                            def _on_upload_line(line: str) -> None:
+                                if progress_cb:
+                                    elapsed = max(0.001, time.monotonic() - start_time)
+                                    progress_cb(
+                                        JobProgressEvent(
+                                            phase="UPLOADING",
+                                            shard_index=shard.index + 1,
+                                            total_shards=total_shards,
+                                            completed_bytes=already_done_bytes + session_bytes,
+                                            total_bytes=job.total_bytes,
+                                            message=f"Uploading {shard.filename}: {line}",
+                                            speed_bps=session_bytes / elapsed,
+                                        )
+                                    )
+
+                            # Final verify_remote_shards audits every shard's size + MD5 in one call
+                            provider.upload_file(
+                                local_path=tar_dest,
+                                remote_path=remote_shard_path,
+                                expected_md5="",
+                                progress_cb=_on_upload_line,
+                            )
+                            if cleanup_after and tar_dest.exists():
+                                try:
+                                    tar_dest.unlink()
+                                except OSError:
+                                    pass
+
+                        self.store.mark_shard_done(job_id, shard, updated_files=shard_files)
 
                 # Finalize: actively verify EVERY shard on destination BEFORE writing manifest & status.json!
                 self.store.update_job_status(job_id, "VERIFYING")
@@ -382,6 +424,203 @@ class BackupOrchestrator:
         updated = self.store.get_job(job_id)
         assert updated is not None
         return updated
+
+    def _run_parallel_upload(
+        self,
+        job: JobRecord,
+        provider: StorageProvider,
+        shards_with_status: list[tuple[ShardInfo, str]],
+        shards_remote_dir: str,
+        job_scratch: Path,
+        workers: int,
+        already_done_bytes: int,
+        start_time: float,
+        progress_cb: Optional[ProgressCallback],
+    ) -> None:
+        """Pipeline: 1 background packer thread -> bounded queue(1) -> N parallel uploaders."""
+        total_shards = len(shards_with_status)
+        pending: list[ShardInfo] = []
+        done_count = 0
+
+        for shard, status in shards_with_status:
+            if status == "DONE":
+                done_count += 1
+                if progress_cb:
+                    progress_cb(
+                        JobProgressEvent(
+                            phase="SKIP",
+                            shard_index=shard.index + 1,
+                            total_shards=total_shards,
+                            completed_bytes=already_done_bytes,
+                            total_bytes=job.total_bytes,
+                            message=f"Skipping already completed {shard.filename}",
+                        )
+                    )
+            else:
+                pending.append(shard)
+
+        if not pending:
+            return
+
+        job_scratch.mkdir(parents=True, exist_ok=True)
+        # Queue size 1 bounds temp scratch to at most (workers + 1) shards on disk simultaneously
+        work_q: queue.Queue[Optional[tuple[ShardInfo, list[FileEntry], Path]]] = queue.Queue(maxsize=1)
+        stop_event = threading.Event()
+        state_lock = threading.Lock()
+        first_error: list[BaseException] = []
+        uploaded_session_bytes = [0]
+        completed_shards = [done_count]
+        active_uploading: set[int] = set()
+        active_packing = [0]  # 0 means idle, else 1-based shard index
+
+        def _record_error(exc: BaseException) -> None:
+            with state_lock:
+                if not first_error:
+                    first_error.append(exc)
+            stop_event.set()
+            term = getattr(provider, "terminate_active_transfers", None)
+            if callable(term):
+                term()
+
+        def _emit_aggregate(phase: str, msg: str = "") -> None:
+            if not progress_cb:
+                return
+            with state_lock:
+                elapsed = max(0.001, time.monotonic() - start_time)
+                done_b = already_done_bytes + uploaded_session_bytes[0]
+                spd = uploaded_session_bytes[0] / elapsed
+                done_s = completed_shards[0]
+                act_u = sorted(active_uploading)
+                act_p = active_packing[0]
+            if not msg:
+                parts = []
+                if act_u:
+                    parts.append(f"{len(act_u)} uploading ({','.join(f'#{i}' for i in act_u)})")
+                if act_p:
+                    parts.append(f"packing #{act_p}")
+                msg = " | ".join(parts) if parts else "working..."
+            progress_cb(
+                JobProgressEvent(
+                    phase=phase,
+                    shard_index=done_s,
+                    total_shards=total_shards,
+                    completed_bytes=done_b,
+                    total_bytes=job.total_bytes,
+                    message=msg,
+                    speed_bps=spd,
+                )
+            )
+
+        def _packer_worker() -> None:
+            try:
+                for shard in pending:
+                    if stop_event.is_set():
+                        break
+                    shard_files = self.store.get_files_for_shard(job.job_id, shard.index)
+                    tar_dest = job_scratch / shard.filename
+                    with state_lock:
+                        active_packing[0] = shard.index + 1
+                    _emit_aggregate("PIPELINE")
+                    write_shard_tar(
+                        source_root=job.local_path,
+                        shard=shard,
+                        shard_files=shard_files,
+                        dest_tar_path=tar_dest,
+                    )
+                    with state_lock:
+                        active_packing[0] = 0
+
+                    handed_off = False
+                    while not stop_event.is_set():
+                        try:
+                            work_q.put((shard, shard_files, tar_dest), timeout=0.2)
+                            handed_off = True
+                            break
+                        except queue.Full:
+                            continue
+                    if not handed_off and tar_dest.exists():
+                        try:
+                            tar_dest.unlink()
+                        except OSError:
+                            pass
+                        break
+            except BaseException as exc:
+                _record_error(exc)
+            finally:
+                with state_lock:
+                    active_packing[0] = 0
+                for _ in range(workers):
+                    while not stop_event.is_set():
+                        try:
+                            work_q.put(None, timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
+
+        def _uploader_worker() -> None:
+            while not stop_event.is_set():
+                try:
+                    item = work_q.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                shard, shard_files, tar_dest = item
+                remote_shard_path = provider.join(shards_remote_dir, shard.filename)
+                with state_lock:
+                    active_uploading.add(shard.index + 1)
+                _emit_aggregate("PIPELINE")
+                try:
+                    # Final verify_remote_shards audits every shard's size + MD5 in one lsjson call
+                    provider.upload_file(
+                        local_path=tar_dest,
+                        remote_path=remote_shard_path,
+                        expected_md5="",
+                        progress_cb=lambda _line: _emit_aggregate("PIPELINE"),
+                    )
+                    self.store.mark_shard_done(job.job_id, shard, updated_files=shard_files)
+                    with state_lock:
+                        uploaded_session_bytes[0] += shard.raw_bytes
+                        completed_shards[0] += 1
+                    _emit_aggregate("PIPELINE")
+                except BaseException as exc:
+                    if not stop_event.is_set():
+                        _record_error(exc)
+                finally:
+                    with state_lock:
+                        active_uploading.discard(shard.index + 1)
+                    if tar_dest.exists():
+                        try:
+                            tar_dest.unlink()
+                        except OSError:
+                            pass
+
+        threads: list[threading.Thread] = [
+            threading.Thread(target=_packer_worker, name="wa-packer", daemon=True)
+        ]
+        for idx in range(workers):
+            threads.append(
+                threading.Thread(target=_uploader_worker, name=f"wa-uploader-{idx}", daemon=True)
+            )
+        for t in threads:
+            t.start()
+
+        try:
+            while any(t.is_alive() for t in threads):
+                for t in threads:
+                    t.join(timeout=0.2)
+        except KeyboardInterrupt:
+            stop_event.set()
+            term = getattr(provider, "terminate_active_transfers", None)
+            if callable(term):
+                term()
+            for t in threads:
+                t.join(timeout=2.0)
+            shutil.rmtree(job_scratch, ignore_errors=True)
+            raise
+
+        if first_error:
+            raise first_error[0]
 
 
 class RestoreOrchestrator:
@@ -457,6 +696,7 @@ class RestoreOrchestrator:
         job_id: str,
         provider: Optional[StorageProvider] = None,
         progress_cb: Optional[ProgressCallback] = None,
+        max_workers: Optional[int] = None,
     ) -> tuple[JobRecord, dict[str, Any]]:
         job = self.store.get_job(job_id)
         if not job:
@@ -470,6 +710,9 @@ class RestoreOrchestrator:
         job_scratch = self.scratch_root / job_id
         dest_root = Path(job.local_path)
         shards_remote_dir = provider.join(job.remote_backup_path, "shards")
+
+        max_shard_sz = max((s.tar_bytes or s.raw_bytes for s, _ in shards_with_status), default=DEFAULT_SHARD_BYTES)
+        workers = choose_worker_count(provider, self.scratch_root, max_shard_sz, requested=max_workers)
 
         self.store.update_job_status(job_id, "RUNNING")
         start_time = time.monotonic()
@@ -485,88 +728,102 @@ class RestoreOrchestrator:
                     if parts:
                         (dest_root / Path(*parts)).mkdir(parents=True, exist_ok=True)
 
-                for shard, status in shards_with_status:
-                    if status == "DONE":
-                        if progress_cb:
-                            progress_cb(
-                                JobProgressEvent(
-                                    phase="SKIP",
-                                    shard_index=shard.index + 1,
-                                    total_shards=total_shards,
-                                    completed_bytes=already_done_bytes + session_bytes,
-                                    total_bytes=job.total_bytes,
-                                    message=f"Skipping already restored {shard.filename}",
-                                )
-                            )
-                        continue
-
-                    remote_shard_path = provider.join(shards_remote_dir, shard.filename)
-                    direct_src = provider.direct_local_path(remote_shard_path)
-
-                    if direct_src is not None:
-                        local_tar = direct_src
-                        cleanup_after = False
-                    else:
-                        job_scratch.mkdir(parents=True, exist_ok=True)
-                        local_tar = job_scratch / shard.filename
-                        cleanup_after = True
-
-                        def _on_dl_line(line: str) -> None:
+                if workers > 1 and provider.direct_local_path("") is None:
+                    self._run_parallel_download(
+                        job=job,
+                        provider=provider,
+                        shards_with_status=shards_with_status,
+                        shards_remote_dir=shards_remote_dir,
+                        job_scratch=job_scratch,
+                        dest_root=dest_root,
+                        workers=workers,
+                        already_done_bytes=already_done_bytes,
+                        start_time=start_time,
+                        progress_cb=progress_cb,
+                    )
+                else:
+                    for shard, status in shards_with_status:
+                        if status == "DONE":
                             if progress_cb:
-                                elapsed = max(0.001, time.monotonic() - start_time)
                                 progress_cb(
                                     JobProgressEvent(
-                                        phase="DOWNLOADING",
+                                        phase="SKIP",
                                         shard_index=shard.index + 1,
                                         total_shards=total_shards,
                                         completed_bytes=already_done_bytes + session_bytes,
                                         total_bytes=job.total_bytes,
-                                        message=f"Downloading {shard.filename}: {line}",
+                                        message=f"Skipping already restored {shard.filename}",
+                                    )
+                                )
+                            continue
+
+                        remote_shard_path = provider.join(shards_remote_dir, shard.filename)
+                        direct_src = provider.direct_local_path(remote_shard_path)
+
+                        if direct_src is not None:
+                            local_tar = direct_src
+                            cleanup_after = False
+                        else:
+                            job_scratch.mkdir(parents=True, exist_ok=True)
+                            local_tar = job_scratch / shard.filename
+                            cleanup_after = True
+
+                            def _on_dl_line(line: str) -> None:
+                                if progress_cb:
+                                    elapsed = max(0.001, time.monotonic() - start_time)
+                                    progress_cb(
+                                        JobProgressEvent(
+                                            phase="DOWNLOADING",
+                                            shard_index=shard.index + 1,
+                                            total_shards=total_shards,
+                                            completed_bytes=already_done_bytes + session_bytes,
+                                            total_bytes=job.total_bytes,
+                                            message=f"Downloading {shard.filename}: {line}",
+                                            speed_bps=session_bytes / elapsed,
+                                        )
+                                    )
+
+                            provider.download_file(
+                                remote_path=remote_shard_path,
+                                local_path=local_tar,
+                                progress_cb=_on_dl_line,
+                            )
+
+                        shard_files = self.store.get_files_for_shard(job_id, shard.index)
+                        expected_hashes = {f.rel_path: f.sha256 for f in shard_files if f.sha256}
+
+                        def _on_extract_bytes(n: int) -> None:
+                            nonlocal session_bytes
+                            session_bytes += n
+                            if progress_cb:
+                                elapsed = max(0.001, time.monotonic() - start_time)
+                                progress_cb(
+                                    JobProgressEvent(
+                                        phase="EXTRACTING",
+                                        shard_index=shard.index + 1,
+                                        total_shards=total_shards,
+                                        completed_bytes=already_done_bytes + session_bytes,
+                                        total_bytes=job.total_bytes,
+                                        message=f"Verifying & extracting {shard.filename} ({shard.file_count} files)",
                                         speed_bps=session_bytes / elapsed,
                                     )
                                 )
 
-                        provider.download_file(
-                            remote_path=remote_shard_path,
-                            local_path=local_tar,
-                            progress_cb=_on_dl_line,
+                        extract_shard_tar(
+                            tar_path=local_tar,
+                            dest_root=dest_root,
+                            expected_sha256=shard.sha256,
+                            expected_file_hashes=expected_hashes,
+                            byte_progress_cb=_on_extract_bytes,
                         )
 
-                    shard_files = self.store.get_files_for_shard(job_id, shard.index)
-                    expected_hashes = {f.rel_path: f.sha256 for f in shard_files if f.sha256}
+                        if cleanup_after and local_tar.exists():
+                            try:
+                                local_tar.unlink()
+                            except OSError:
+                                pass
 
-                    def _on_extract_bytes(n: int) -> None:
-                        nonlocal session_bytes
-                        session_bytes += n
-                        if progress_cb:
-                            elapsed = max(0.001, time.monotonic() - start_time)
-                            progress_cb(
-                                JobProgressEvent(
-                                    phase="EXTRACTING",
-                                    shard_index=shard.index + 1,
-                                    total_shards=total_shards,
-                                    completed_bytes=already_done_bytes + session_bytes,
-                                    total_bytes=job.total_bytes,
-                                    message=f"Verifying & extracting {shard.filename} ({shard.file_count} files)",
-                                    speed_bps=session_bytes / elapsed,
-                                )
-                            )
-
-                    extract_shard_tar(
-                        tar_path=local_tar,
-                        dest_root=dest_root,
-                        expected_sha256=shard.sha256,
-                        expected_file_hashes=expected_hashes,
-                        byte_progress_cb=_on_extract_bytes,
-                    )
-
-                    if cleanup_after and local_tar.exists():
-                        try:
-                            local_tar.unlink()
-                        except OSError:
-                            pass
-
-                    self.store.mark_shard_done(job_id, shard)
+                        self.store.mark_shard_done(job_id, shard)
 
                 # Post-restore verification
                 self.store.update_job_status(job_id, "VERIFYING")
@@ -614,6 +871,203 @@ class RestoreOrchestrator:
         updated = self.store.get_job(job_id)
         assert updated is not None
         return updated, verification_report
+
+    def _run_parallel_download(
+        self,
+        job: JobRecord,
+        provider: StorageProvider,
+        shards_with_status: list[tuple[ShardInfo, str]],
+        shards_remote_dir: str,
+        job_scratch: Path,
+        dest_root: Path,
+        workers: int,
+        already_done_bytes: int,
+        start_time: float,
+        progress_cb: Optional[ProgressCallback],
+    ) -> None:
+        """Pipeline: N parallel downloaders (bounded scratch) -> sequential verified extractor."""
+        total_shards = len(shards_with_status)
+        pending: list[ShardInfo] = []
+        done_count = 0
+
+        for shard, status in shards_with_status:
+            if status == "DONE":
+                done_count += 1
+                if progress_cb:
+                    progress_cb(
+                        JobProgressEvent(
+                            phase="SKIP",
+                            shard_index=shard.index + 1,
+                            total_shards=total_shards,
+                            completed_bytes=already_done_bytes,
+                            total_bytes=job.total_bytes,
+                            message=f"Skipping already restored {shard.filename}",
+                        )
+                    )
+            else:
+                pending.append(shard)
+
+        if not pending:
+            return
+
+        job_scratch.mkdir(parents=True, exist_ok=True)
+        pending_q: queue.Queue[ShardInfo] = queue.Queue()
+        for s in pending:
+            pending_q.put(s)
+
+        ready_q: queue.Queue[tuple[ShardInfo, Path]] = queue.Queue()
+        scratch_slots = threading.Semaphore(workers + 1)
+        stop_event = threading.Event()
+        state_lock = threading.Lock()
+        first_error: list[BaseException] = []
+        restored_session_bytes = [0]
+        completed_shards = [done_count]
+        active_dl: set[int] = set()
+        active_extract = [0]
+
+        def _record_error(exc: BaseException) -> None:
+            with state_lock:
+                if not first_error:
+                    first_error.append(exc)
+            stop_event.set()
+            term = getattr(provider, "terminate_active_transfers", None)
+            if callable(term):
+                term()
+
+        def _emit_aggregate() -> None:
+            if not progress_cb:
+                return
+            with state_lock:
+                elapsed = max(0.001, time.monotonic() - start_time)
+                done_b = already_done_bytes + restored_session_bytes[0]
+                spd = restored_session_bytes[0] / elapsed
+                done_s = completed_shards[0]
+                act_d = sorted(active_dl)
+                act_e = active_extract[0]
+            parts = []
+            if act_d:
+                parts.append(f"{len(act_d)} downloading ({','.join(f'#{i}' for i in act_d)})")
+            if act_e:
+                parts.append(f"extracting #{act_e}")
+            progress_cb(
+                JobProgressEvent(
+                    phase="PIPELINE",
+                    shard_index=done_s,
+                    total_shards=total_shards,
+                    completed_bytes=done_b,
+                    total_bytes=job.total_bytes,
+                    message=" | ".join(parts) if parts else "working...",
+                    speed_bps=spd,
+                )
+            )
+
+        def _dl_worker() -> None:
+            while not stop_event.is_set():
+                try:
+                    shard = pending_q.get_nowait()
+                except queue.Empty:
+                    return
+                acquired = False
+                while not stop_event.is_set():
+                    if scratch_slots.acquire(timeout=0.2):
+                        acquired = True
+                        break
+                if not acquired:
+                    return
+                local_tar = job_scratch / shard.filename
+                remote_shard_path = provider.join(shards_remote_dir, shard.filename)
+                with state_lock:
+                    active_dl.add(shard.index + 1)
+                _emit_aggregate()
+                try:
+                    provider.download_file(
+                        remote_path=remote_shard_path,
+                        local_path=local_tar,
+                        progress_cb=lambda _line: _emit_aggregate(),
+                    )
+                    ready_q.put((shard, local_tar))
+                except BaseException as exc:
+                    scratch_slots.release()
+                    if local_tar.exists():
+                        try:
+                            local_tar.unlink()
+                        except OSError:
+                            pass
+                    if not stop_event.is_set():
+                        _record_error(exc)
+                    return
+                finally:
+                    with state_lock:
+                        active_dl.discard(shard.index + 1)
+
+        dl_threads = [
+            threading.Thread(target=_dl_worker, name=f"wa-dl-{i}", daemon=True)
+            for i in range(workers)
+        ]
+        for t in dl_threads:
+            t.start()
+
+        extracted_in_session = 0
+        try:
+            while extracted_in_session < len(pending):
+                if first_error:
+                    break
+                try:
+                    shard, local_tar = ready_q.get(timeout=0.2)
+                except queue.Empty:
+                    if not any(t.is_alive() for t in dl_threads) and ready_q.empty():
+                        break
+                    continue
+
+                with state_lock:
+                    active_extract[0] = shard.index + 1
+                _emit_aggregate()
+                try:
+                    shard_files = self.store.get_files_for_shard(job.job_id, shard.index)
+                    expected_hashes = {f.rel_path: f.sha256 for f in shard_files if f.sha256}
+                    extract_shard_tar(
+                        tar_path=local_tar,
+                        dest_root=dest_root,
+                        expected_sha256=shard.sha256,
+                        expected_file_hashes=expected_hashes,
+                    )
+                    self.store.mark_shard_done(job.job_id, shard)
+                    extracted_in_session += 1
+                    with state_lock:
+                        restored_session_bytes[0] += shard.raw_bytes
+                        completed_shards[0] += 1
+                    _emit_aggregate()
+                finally:
+                    with state_lock:
+                        active_extract[0] = 0
+                    if local_tar.exists():
+                        try:
+                            local_tar.unlink()
+                        except OSError:
+                            pass
+                    scratch_slots.release()
+        except KeyboardInterrupt:
+            stop_event.set()
+            term = getattr(provider, "terminate_active_transfers", None)
+            if callable(term):
+                term()
+            for t in dl_threads:
+                t.join(timeout=2.0)
+            shutil.rmtree(job_scratch, ignore_errors=True)
+            raise
+        except BaseException:
+            stop_event.set()
+            term = getattr(provider, "terminate_active_transfers", None)
+            if callable(term):
+                term()
+            for t in dl_threads:
+                t.join(timeout=2.0)
+            raise
+
+        for t in dl_threads:
+            t.join(timeout=2.0)
+        if first_error:
+            raise first_error[0]
 
 
 def verify_restored_files(
