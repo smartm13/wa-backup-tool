@@ -214,6 +214,28 @@ class JobStore:
                 (status, error_message, utc_now_iso(), job_id),
             )
 
+    def enqueue_job(self, job_id: str) -> None:
+        """Mark a job as QUEUED so the active orchestrator runs it next in FIFO order."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET status = 'QUEUED', error_message = '', updated_at = ? WHERE job_id = ?",
+                (utc_now_iso(), job_id),
+            )
+
+    def get_next_queued_job(self) -> Optional[JobRecord]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE status = 'QUEUED' ORDER BY created_at ASC LIMIT 1"
+            ).fetchone()
+            return self._row_to_job(row) if row else None
+
+    def list_queued_jobs(self) -> list[JobRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE status = 'QUEUED' ORDER BY created_at ASC"
+            ).fetchall()
+            return [self._row_to_job(r) for r in rows]
+
     def get_shards(self, job_id: str) -> list[tuple[ShardInfo, str]]:
         with self._connect() as conn:
             rows = conn.execute(

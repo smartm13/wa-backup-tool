@@ -28,6 +28,7 @@ from .models import (
     ShardInfo,
 )
 from .providers import StorageProvider, build_provider
+from .runner import hold_runner_lock
 from .scanner import DEFAULT_WHATSAPP_DEST, check_local_space, slugify_device
 from .tar_engine import (
     compute_file_hashes,
@@ -236,12 +237,12 @@ class BackupOrchestrator:
         max_shard_raw = max((s.raw_bytes for s, _ in shards_with_status), default=DEFAULT_SHARD_BYTES)
         workers = choose_worker_count(provider, self.scratch_root, max_shard_raw, requested=max_workers)
 
-        self.store.update_job_status(job_id, "RUNNING")
         start_time = time.monotonic()
         session_bytes = 0
         already_done_bytes = sum(s.raw_bytes for s, st in shards_with_status if st == "DONE")
 
-        with TermuxWakeLock():
+        with hold_runner_lock(self.store, job=job), TermuxWakeLock():
+            self.store.update_job_status(job_id, "RUNNING")
             try:
                 provider.ensure_dir(job.remote_backup_path)
                 provider.ensure_dir(shards_remote_dir)
@@ -765,13 +766,13 @@ class RestoreOrchestrator:
         max_shard_sz = max((s.tar_bytes or s.raw_bytes for s, _ in shards_with_status), default=DEFAULT_SHARD_BYTES)
         workers = choose_worker_count(provider, self.scratch_root, max_shard_sz, requested=max_workers)
 
-        self.store.update_job_status(job_id, "RUNNING")
         start_time = time.monotonic()
         session_bytes = 0
         already_done_bytes = sum(s.raw_bytes for s, st in shards_with_status if st == "DONE")
         verification_report: dict[str, Any] = {}
 
-        with TermuxWakeLock():
+        with hold_runner_lock(self.store, job=job), TermuxWakeLock():
+            self.store.update_job_status(job_id, "RUNNING")
             try:
                 dest_root.mkdir(parents=True, exist_ok=True)
                 for empty_rel in extra.get("empty_dirs", []):

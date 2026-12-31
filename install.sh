@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# wa-backup-tool — One-liner installer & launcher for Termux (Android), Linux, macOS
+# wa-backup-tool — One-liner installer, updater & smart launcher
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/smartm13/wa-backup-tool/main/install.sh | bash
+#
+# Behavior when already installed:
+#   - Skips package installation if python3, git, and rclone are present
+#   - Fast-forward updates the repo if newer commits exist on origin/main
+#     (gracefully continues offline or if local edits exist)
+#   - Launches `wa-backup` interactively (which detects any already-running job)
 # ==============================================================================
 set -euo pipefail
 
@@ -16,12 +22,19 @@ is_termux() {
     [[ -n "${TERMUX_VERSION:-}" ]] || [[ "${PREFIX:-}" == *"/com.termux/"* ]]
 }
 
-echo "================================================================"
-echo "  WA Backup Tool — Installer & Launcher"
-echo "================================================================"
+# Detect if setup was already completed previously
+ALREADY_INSTALLED=0
+if [[ -d "${REPO_DIR}/.git" ]]; then
+    ALREADY_INSTALLED=1
+fi
+
+if [[ "${ALREADY_INSTALLED}" == "0" ]]; then
+    echo "================================================================"
+    echo "  WA Backup Tool — Installer & Launcher"
+    echo "================================================================"
+fi
 
 if is_termux; then
-    echo "[*] Detected Termux on Android."
     MISSING_PKGS=()
     command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1 || MISSING_PKGS+=(python)
     command -v git >/dev/null 2>&1 || MISSING_PKGS+=(git)
@@ -31,7 +44,7 @@ if is_termux; then
         echo "[*] Installing required Termux packages: ${MISSING_PKGS[*]}"
         pkg update -y
         pkg install -y "${MISSING_PKGS[@]}"
-    else
+    elif [[ "${ALREADY_INSTALLED}" == "0" ]]; then
         echo "[*] python, git, and rclone are already installed."
     fi
 
@@ -48,7 +61,6 @@ if is_termux; then
 
     BIN_DIR="${PREFIX}/bin"
 else
-    echo "[*] Detected standard Unix environment."
     if ! command -v python3 >/dev/null 2>&1; then
         echo "[ERROR] python3 is required (Python 3.10+)." >&2
         exit 1
@@ -73,9 +85,18 @@ if [[ -n "${SCRIPT_SOURCE_DIR}" ]]; then
     APP_CLI_DIR="${SCRIPT_SOURCE_DIR}/cli"
 else
     if [[ -d "${REPO_DIR}/.git" ]]; then
-        echo "[*] Updating existing checkout in ${REPO_DIR}..."
-        git -C "${REPO_DIR}" fetch --depth 1 origin "${REPO_BRANCH}"
-        git -C "${REPO_DIR}" checkout -B "${REPO_BRANCH}" "origin/${REPO_BRANCH}"
+        OLD_REV="$(git -C "${REPO_DIR}" rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
+        if git -C "${REPO_DIR}" fetch --quiet --depth 1 origin "${REPO_BRANCH}" 2>/dev/null; then
+            REMOTE_REV="$(git -C "${REPO_DIR}" rev-parse --short "origin/${REPO_BRANCH}" 2>/dev/null || echo '')"
+            if [[ -n "${REMOTE_REV}" && "${OLD_REV}" != "${REMOTE_REV}" ]]; then
+                if [[ -z "$(git -C "${REPO_DIR}" status --porcelain 2>/dev/null)" ]]; then
+                    git -C "${REPO_DIR}" checkout --quiet -B "${REPO_BRANCH}" "origin/${REPO_BRANCH}"
+                    echo "[*] Updated wa-backup-tool (${OLD_REV} -> ${REMOTE_REV})."
+                else
+                    echo "[!] Update available (${OLD_REV} -> ${REMOTE_REV}), skipped because local files were modified."
+                fi
+            fi
+        fi
     else
         echo "[*] Cloning ${REPO_URL} into ${REPO_DIR}..."
         git clone --depth 1 --branch "${REPO_BRANCH}" "${REPO_URL}" "${REPO_DIR}"
@@ -83,7 +104,7 @@ else
     APP_CLI_DIR="${REPO_DIR}/cli"
 fi
 
-# Install 'wa-backup' launcher command
+# Ensure 'wa-backup' launcher command is present and up to date
 LAUNCHER="${BIN_DIR}/wa-backup"
 cat > "${LAUNCHER}" <<EOF
 #!/usr/bin/env bash
@@ -93,9 +114,11 @@ exec python3 -m wa_backup "\$@"
 EOF
 chmod +x "${LAUNCHER}"
 
-echo "[*] Installed command: ${LAUNCHER}"
-echo "[*] You can launch the tool anytime by running: wa-backup"
-echo ""
+if [[ "${ALREADY_INSTALLED}" == "0" ]]; then
+    echo "[*] Installed command: ${LAUNCHER}"
+    echo "[*] You can launch the tool anytime by running: wa-backup"
+    echo ""
+fi
 
 # Launch interactive TUI immediately, re-attaching /dev/tty when invoked via 'curl ... | bash'
 if [[ "${WA_BACKUP_NO_LAUNCH:-0}" != "1" ]]; then

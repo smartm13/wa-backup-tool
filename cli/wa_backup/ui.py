@@ -2,18 +2,32 @@
 
 from __future__ import annotations
 
+import getpass
 import json
 import os
 import shutil
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 from . import DEFAULT_SHARD_BYTES, __version__
 from .adb_fallback import generate_adb_move_script
+from .config_bundle import (
+    ConfigBundleError,
+    apply_imported_config,
+    build_config_bundle,
+    encode_compact_transfer_code,
+    export_config_to_file,
+    load_tool_settings,
+    parse_bundle_input,
+    read_rclone_remotes,
+    save_tool_settings,
+    unpack_config_bundle,
+)
 from .db import JobStore
 from .engine import (
     BackupOrchestrator,
@@ -43,6 +57,13 @@ from .providers.gdrive_rclone import (
     list_rclone_remotes,
     run_interactive_rclone_setup,
 )
+from .runner import (
+    ActiveJobRunningError,
+    ActiveRunInfo,
+    drain_queued_jobs,
+    get_active_run,
+    hold_runner_lock,
+)
 from .scanner import (
     DEFAULT_WHATSAPP_DEST,
     check_local_space,
@@ -54,6 +75,21 @@ from .scanner import (
 )
 from .tar_engine import SourceFileMissingError
 from .updater import UpdateInfo, apply_update, check_for_update, restart_self
+
+try:
+    import termios  # type: ignore[import-not-found]
+except ImportError:
+    termios = None  # type: ignore[assignment]
+
+try:
+    import select as _select
+except ImportError:
+    _select = None  # type: ignore[assignment]
+
+try:
+    import msvcrt as _msvcrt  # type: ignore[import-not-found]
+except ImportError:
+    _msvcrt = None  # type: ignore[assignment]
 
 # ANSI styling helpers (gracefully disabled when output is not a TTY)
 USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
@@ -96,6 +132,68 @@ def header(title: str) -> None:
     hr()
     print(bold(cyan(f"  {title}")))
     hr()
+
+
+def drain_stdin() -> None:
+    """Discard any buffered keystrokes typed while a long operation or job was running."""
+    try:
+        if not sys.stdin or not sys.stdin.isatty():
+            return
+    except Exception:
+        return
+
+    if termios is not None:
+        try:
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+        except Exception:
+            pass
+    if _msvcrt is not None:
+        try:
+            while _msvcrt.kbhit():
+                _msvcrt.getwch()
+        except Exception:
+            pass
+    elif _select is not None:
+        try:
+            fd = sys.stdin.fileno()
+            while _select.select([fd], [], [], 0.0)[0]:
+                chunk = os.read(fd, 1024)
+                if not chunk:
+                    break
+        except Exception:
+            pass
+
+
+@contextmanager
+def suppress_tty_input() -> Iterator[None]:
+    """
+    Suppress local key echo during an active job (while keeping Ctrl+C signals enabled)
+    and flush every buffered keystroke on exit so stray taps never trigger post-job menus.
+    """
+    fd: Optional[int] = None
+    saved_attrs = None
+    if termios is not None:
+        try:
+            if sys.stdin and sys.stdin.isatty():
+                fd = sys.stdin.fileno()
+                saved_attrs = termios.tcgetattr(fd)
+                new_attrs = list(saved_attrs)
+                # Disable ECHO while keeping ISIG active so Ctrl+C still pauses cleanly
+                new_attrs[3] = new_attrs[3] & ~termios.ECHO
+                termios.tcsetattr(fd, termios.TCSANOW, new_attrs)
+        except Exception:
+            fd = None
+            saved_attrs = None
+    try:
+        yield
+    finally:
+        drain_stdin()
+        if fd is not None and saved_attrs is not None and termios is not None:
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, saved_attrs)
+            except Exception:
+                pass
+        drain_stdin()
 
 
 def prompt(text: str, default: str = "") -> str:
@@ -426,16 +524,18 @@ def flow_backup(store: JobStore) -> None:
     # 2. Scan folder
     print(f"\nScanning {source_path} ...")
     try:
-        scan = scan_whatsapp_folder(
-            source_path,
-            variant=variant,
-            progress_cb=lambda cnt, b: sys.stdout.write(
-                f"\r  Scanned {cnt:,} files ({format_bytes(b)})...   "
+        with suppress_tty_input():
+            scan = scan_whatsapp_folder(
+                source_path,
+                variant=variant,
+                progress_cb=lambda cnt, b: sys.stdout.write(
+                    f"\r  Scanned {cnt:,} files ({format_bytes(b)})...   "
+                )
+                or sys.stdout.flush(),
             )
-            or sys.stdout.flush(),
-        )
         print()
     except Exception as exc:
+        drain_stdin()
         print(red(f"\nFailed to scan folder: {exc}"))
         return
 
@@ -471,13 +571,19 @@ def flow_backup(store: JobStore) -> None:
         return
 
     # 4. Label & shard size before checking scratch space (oversized videos determine max scratch)
+    saved_prefs = load_tool_settings(store.db_path.parent)
+    default_shard_mib = str(int(saved_prefs.get("default_shard_mib") or 256))
     device_name = prompt("Source device name", detect_device_name())
     label = prompt("Optional backup label (e.g. 'before_reset')", "")
-    shard_mb_str = prompt("Target shard size in MiB", "200")
+    shard_mb_str = prompt("Target shard size in MiB", default_shard_mib)
     try:
-        shard_bytes = max(10, int(shard_mb_str)) * 1024 * 1024
+        shard_mib = max(10, int(shard_mb_str))
+        shard_bytes = shard_mib * 1024 * 1024
     except ValueError:
+        shard_mib = DEFAULT_SHARD_BYTES // (1024 * 1024)
         shard_bytes = DEFAULT_SHARD_BYTES
+
+    _remember_provider_prefs(store, provider, master_dir, shard_mib=shard_mib)
 
     # 5. Space check (Local FS exact check / Drive quota check + worst-case local scratch check)
     sc = provider.check_space(master_dir, scan.estimated_tar_bytes)
@@ -521,29 +627,7 @@ def flow_backup(store: JobStore) -> None:
         f"  {dim('Press Ctrl+C anytime to pause cleanly — resume later from Job History.')}\n"
     )
 
-    try:
-        done_job = orch.run_job(job.job_id, provider=provider, progress_cb=_make_progress_printer())
-        print(f"\n\n{green(bold('BACKUP COMPLETE & DESTINATION VERIFIED!'))}")
-        print(f"  Job ID     : {done_job.job_id}")
-        print(f"  Backup ID  : {done_job.backup_id}")
-        print(f"  Location   : {done_job.remote_backup_path}")
-        print(f"  Files      : {done_job.total_files:,} ({format_bytes(done_job.total_bytes)})")
-    except KeyboardInterrupt:
-        print(
-            f"\n\n{yellow(bold('Backup PAUSED cleanly.'))} "
-            f"Resume job {bold(job.job_id)} anytime from 'Job History & Resume'."
-        )
-    except SourceFileMissingError as exc:
-        print(f"\n\n{red(bold('Backup FAILED — Source file disappeared after scan:'))} {exc.rel_path}")
-        print(
-            yellow(
-                "WhatsApp or Android modified/deleted a file after the initial scan.\n"
-                "Please ensure WhatsApp is force-stopped and start a fresh Backup scan."
-            )
-        )
-    except Exception as exc:
-        print(f"\n\n{red(bold('Backup FAILED:'))} {exc}")
-        print(f"You can fix the issue and resume job {bold(job.job_id)} from 'Job History & Resume'.")
+    _execute_job_with_orchestrator(store, job, provider=provider)
 
 
 def flow_restore(store: JobStore) -> None:
@@ -727,6 +811,8 @@ def flow_restore(store: JobStore) -> None:
         if dl_workers > 1
         else ""
     )
+    _remember_provider_prefs(store, provider, master_dir)
+
     print(
         f"\n{green('Created resumable restore job')} {bold(job.job_id)}\n"
         f"  Backup      : {bold(job.backup_id)}\n"
@@ -736,34 +822,9 @@ def flow_restore(store: JobStore) -> None:
         f"  {dim('Press Ctrl+C anytime to pause cleanly — resume later from Job History.')}\n"
     )
 
-    try:
-        done_job, report = orch.run_job(job.job_id, provider=provider, progress_cb=_make_progress_printer())
-        print(f"\n\n{green(bold('RESTORE COMPLETE & SHA-256 VERIFIED!'))}")
-        print(f"  Destination : {done_job.local_path}")
-        print(
-            f"  Verified    : {report['verified_files']:,} / {report['expected_files']:,} files "
-            f"({format_bytes(report['verified_bytes'])})"
-        )
-        if use_staging_adb:
-            script_path = report.get("adb_script_path", "")
-            print(f"\n{yellow(bold('ADB Move Commands (run from your PC terminal; also saved on phone at ' + script_path + '):'))}\n")
-            print(
-                generate_adb_move_script(
-                    staging_whatsapp_dir=done_job.local_path,
-                    final_whatsapp_dir=target_wa_dest,
-                    expected_file_count=done_job.total_files,
-                )
-            )
-        if confirm("\nShow the step-by-step WhatsApp Offline Restore Checklist now?", True):
-            show_whatsapp_restore_guide()
-    except KeyboardInterrupt:
-        print(
-            f"\n\n{yellow(bold('Restore PAUSED cleanly.'))} "
-            f"Resume job {bold(job.job_id)} anytime from 'Job History & Resume'."
-        )
-    except Exception as exc:
-        print(f"\n\n{red(bold('Restore FAILED:'))} {exc}")
-        print(f"Resume job {bold(job.job_id)} from 'Job History & Resume' once resolved.")
+    ok = _execute_job_with_orchestrator(store, job, provider=provider)
+    if ok and confirm("\nShow the step-by-step WhatsApp Offline Restore Checklist now?", True):
+        show_whatsapp_restore_guide()
 
 
 def flow_jobs(store: JobStore) -> None:
@@ -776,7 +837,9 @@ def flow_jobs(store: JobStore) -> None:
 
         for i, j in enumerate(jobs, 1):
             st_color = (
-                green if j.status == "COMPLETED" else (yellow if j.status in ("PAUSED", "RUNNING", "PLANNING") else red)
+                green
+                if j.status == "COMPLETED"
+                else (cyan if j.status == "QUEUED" else (yellow if j.status in ("PAUSED", "RUNNING", "PLANNING") else red))
             )
             print(
                 f"  {i:2d}) [{st_color(j.status):9s}] {bold(j.job_type):8s} {j.backup_id}\n"
@@ -804,43 +867,24 @@ def flow_jobs(store: JobStore) -> None:
             f"Updated: {format_local_timestamp(job.updated_at)}"
         )
 
-        if job.status != "COMPLETED":
-            if confirm("Resume this incomplete job now?", True):
-                try:
-                    provider = build_provider(job.provider_type, job.provider_config_json)
-                    if job.job_type == "UPLOAD":
-                        BackupOrchestrator(store).run_job(
-                            job.job_id, provider=provider, progress_cb=_make_progress_printer()
-                        )
-                        print(f"\n\n{green(bold('RESUMED BACKUP COMPLETED & DESTINATION VERIFIED!'))}")
-                    else:
-                        done_job, report = RestoreOrchestrator(store).run_job(
-                            job.job_id, provider=provider, progress_cb=_make_progress_printer()
-                        )
-                        print(
-                            f"\n\n{green(bold('RESUMED RESTORE COMPLETED & VERIFIED!'))} "
-                            f"({report['verified_files']:,} files)"
-                        )
-                        extra = json.loads(done_job.extra_json or "{}")
-                        if extra.get("use_staging_adb"):
-                            script_path = report.get("adb_script_path", "")
-                            print(
-                                f"\n{yellow(bold('ADB Move Commands (run from your PC terminal; also saved on phone at ' + script_path + '):'))}\n"
-                            )
-                            print(
-                                generate_adb_move_script(
-                                    staging_whatsapp_dir=done_job.local_path,
-                                    final_whatsapp_dir=extra.get("final_whatsapp_dest", DEFAULT_WHATSAPP_DEST),
-                                    expected_file_count=done_job.total_files,
-                                )
-                            )
-                except KeyboardInterrupt:
-                    print(f"\n\n{yellow('Job paused cleanly again.')}")
-                except SourceFileMissingError as exc:
-                    print(f"\n\n{red(f'Resume blocked — source file vanished after initial scan: {exc.rel_path}')}")
-                    print(yellow("Start a fresh Backup scan after ensuring WhatsApp is force-stopped."))
-                except Exception as exc:
-                    print(f"\n\n{red(f'Resume failed: {exc}')}")
+        active = get_active_run(store)
+        if active and active.job_id == job.job_id:
+            print(yellow(f"\n  This job is currently running in another terminal (PID {active.pid})."))
+            if confirm("Watch live progress of this active job?", True):
+                _flow_watch_active_job(store)
+        elif job.status == "QUEUED":
+            print(cyan("\n  This job is QUEUED to run automatically next under the orchestrator."))
+            if active is None:
+                if confirm("No job is currently running. Start this queued job now?", True):
+                    _execute_job_with_orchestrator(store, job)
+            else:
+                if confirm("Remove this job from the queue (set to PAUSED)?", False):
+                    store.update_job_status(job.job_id, "PAUSED", "Removed from queue by user")
+                    print(yellow(f"  Job {job.job_id} moved to PAUSED."))
+        elif job.status != "COMPLETED":
+            action_label = "Enqueue this job to run after the active job?" if active else "Resume this incomplete job now?"
+            if confirm(action_label, True):
+                _execute_job_with_orchestrator(store, job)
         else:
             if confirm("Re-verify local files (full SHA-256 check) against this job's ledger?", False):
                 print("Running deep SHA-256 verification...")
@@ -894,6 +938,385 @@ def show_whatsapp_restore_guide() -> None:
     input(dim("Press Enter to continue..."))
 
 
+def _remember_provider_prefs(
+    store: JobStore,
+    provider: StorageProvider,
+    master_dir: str,
+    shard_mib: Optional[int] = None,
+) -> None:
+    updates: dict[str, object] = {
+        "default_provider": provider.provider_type,
+        "default_master_dir": master_dir,
+    }
+    if provider.provider_type == "gdrive":
+        remote = getattr(provider, "remote_name", "")
+        if remote:
+            updates["default_rclone_remote"] = remote
+    if shard_mib is not None:
+        updates["default_shard_mib"] = shard_mib
+    try:
+        save_tool_settings(updates, state_dir=store.db_path.parent)
+    except OSError:
+        pass
+
+
+def _format_active_run(active: ActiveRunInfo) -> str:
+    pct = (100.0 * active.transferred_bytes / active.total_bytes) if active.total_bytes > 0 else 0.0
+    shards_txt = (
+        f"Shards {active.completed_shards}/{active.total_shards} "
+        f"({format_bytes(active.transferred_bytes)}/{format_bytes(active.total_bytes)}, {pct:.1f}%)"
+        if active.total_shards > 0
+        else active.status
+    )
+    return (
+        f"[{active.status}] {active.job_type} {active.backup_id or active.job_id} "
+        f"(ID {active.job_id}, PID {active.pid}) — {shards_txt}"
+    )
+
+
+def _execute_single_job_in_lock(
+    store: JobStore,
+    job: JobRecord,
+    provider: Optional[StorageProvider] = None,
+) -> bool:
+    """Execute one UPLOAD or RESTORE job under the already-held orchestrator lock."""
+    prov = provider or build_provider(job.provider_type, job.provider_config_json)
+    with suppress_tty_input():
+        if job.job_type == "UPLOAD":
+            done_job = BackupOrchestrator(store).run_job(
+                job.job_id, provider=prov, progress_cb=_make_progress_printer()
+            )
+            print(f"\n\n{green(bold('BACKUP COMPLETE & DESTINATION VERIFIED!'))}")
+            print(f"  Job ID     : {done_job.job_id}")
+            print(f"  Backup ID  : {done_job.backup_id}")
+            print(f"  Location   : {done_job.remote_backup_path}")
+            print(f"  Files      : {done_job.total_files:,} ({format_bytes(done_job.total_bytes)})")
+            return True
+
+        done_job, report = RestoreOrchestrator(store).run_job(
+            job.job_id, provider=prov, progress_cb=_make_progress_printer()
+        )
+        print(f"\n\n{green(bold('RESTORE COMPLETE & SHA-256 VERIFIED!'))}")
+        print(f"  Destination : {done_job.local_path}")
+        print(
+            f"  Verified    : {report['verified_files']:,} / {report['expected_files']:,} files "
+            f"({format_bytes(report['verified_bytes'])})"
+        )
+        extra = json.loads(done_job.extra_json or "{}")
+        if extra.get("use_staging_adb"):
+            script_path = report.get("adb_script_path", "")
+            print(
+                f"\n{yellow(bold('ADB Move Commands (run from your PC terminal; also saved on phone at ' + script_path + '):'))}\n"
+            )
+            print(
+                generate_adb_move_script(
+                    staging_whatsapp_dir=done_job.local_path,
+                    final_whatsapp_dir=extra.get("final_whatsapp_dest", DEFAULT_WHATSAPP_DEST),
+                    expected_file_count=done_job.total_files,
+                )
+            )
+        return True
+
+
+def _offer_enqueue_on_busy(store: JobStore, job: JobRecord, active: ActiveRunInfo) -> bool:
+    print(f"\n{yellow(bold('Another wa-backup job is already in progress on this device:'))}")
+    print(f"  {cyan(_format_active_run(active))}")
+    print(
+        dim(
+            f"  Only {active.max_parallel_jobs} job(s) can run at a time to protect disk/network stability.\n"
+            "  You can enqueue this job so the running orchestrator starts it automatically next."
+        )
+    )
+    if confirm(f"Enqueue job {job.job_id} to run automatically after the current job?", True):
+        store.enqueue_job(job.job_id)
+        q_pos = len(store.list_queued_jobs())
+        print(
+            green(
+                f"  [QUEUED] Job {job.job_id} added to orchestrator queue (position #{q_pos})."
+            )
+        )
+        return False
+    store.update_job_status(job.job_id, "PAUSED", "Saved as PAUSED while another job was running")
+    print(yellow(f"  Job {job.job_id} saved as PAUSED — start it anytime from Job History."))
+    return False
+
+
+def _execute_job_with_orchestrator(
+    store: JobStore,
+    job: JobRecord,
+    provider: Optional[StorageProvider] = None,
+) -> bool:
+    """
+    Run `job` under the device-wide single-orchestrator lock, eating stray keystrokes while active.
+    If another terminal already holds the lock, offers to enqueue `job` (FIFO).
+    After completing `job`, automatically drains any queued jobs added from other terminals.
+    """
+    active = get_active_run(store)
+    if active is not None and not active.is_same_process:
+        return _offer_enqueue_on_busy(store, job, active)
+
+    prefs = load_tool_settings(store.db_path.parent)
+    max_par = max(1, int(prefs.get("max_parallel_jobs") or 1))
+    primary_ok = False
+
+    try:
+        with hold_runner_lock(store, job=job, max_parallel_jobs=max_par) as lock:
+            try:
+                primary_ok = _execute_single_job_in_lock(store, job, provider=provider)
+            except KeyboardInterrupt:
+                print(
+                    f"\n\n{yellow(bold('Job PAUSED cleanly.'))} "
+                    f"Resume job {bold(job.job_id)} anytime from 'Job History & Resume'."
+                )
+                return False
+            except SourceFileMissingError as exc:
+                print(f"\n\n{red(bold('Backup FAILED — Source file disappeared after scan:'))} {exc.rel_path}")
+                print(
+                    yellow(
+                        "WhatsApp or Android modified/deleted a file after the initial scan.\n"
+                        "Please ensure WhatsApp is force-stopped and start a fresh Backup scan."
+                    )
+                )
+                return False
+            except Exception as exc:
+                print(f"\n\n{red(bold('Job FAILED:'))} {exc}")
+                print(f"Resume job {bold(job.job_id)} from 'Job History & Resume' once resolved.")
+                return False
+
+            # Automatically drain any jobs enqueued from another terminal while we were busy!
+            def _on_next(qjob: JobRecord) -> None:
+                print(
+                    f"\n\n{cyan(bold('[ORCHESTRATOR QUEUE]'))} Starting next queued job "
+                    f"{bold(qjob.job_id)} ({qjob.job_type} {qjob.backup_id})...\n"
+                )
+
+            def _on_err(qjob: JobRecord, exc: Exception) -> None:
+                print(f"\n\n{red(bold(f'Queued job {qjob.job_id} FAILED:'))} {exc}")
+
+            try:
+                drain_queued_jobs(
+                    store=store,
+                    lock=lock,
+                    execute_one=lambda qj: _execute_single_job_in_lock(store, qj),
+                    on_next_queued=_on_next,
+                    on_queued_error=_on_err,
+                )
+            except KeyboardInterrupt:
+                print(f"\n\n{yellow(bold('Queued job PAUSED cleanly.'))}")
+    except ActiveJobRunningError as busy:
+        return _offer_enqueue_on_busy(store, job, busy.active)
+    finally:
+        drain_stdin()
+
+    return primary_ok
+
+
+def _flow_watch_active_job(store: JobStore) -> None:
+    header("Active Job Monitor (Read-Only)")
+    print(dim("Watching live progress from the running orchestrator. Press Ctrl+C to return to menu.\n"))
+    try:
+        with suppress_tty_input():
+            while True:
+                active = get_active_run(store)
+                if active is None:
+                    print(f"\n{green('Active job finished (no orchestrator currently running).')}")
+                    break
+                queued = store.list_queued_jobs()
+                q_suffix = f" | Queued: {len(queued)}" if queued else ""
+                line = f"{_format_active_run(active)}{q_suffix}"
+                cols = shutil.get_terminal_size((80, 24)).columns - 1
+                clear_eol = "\033[K" if USE_COLOR else ""
+                sys.stdout.write(f"\r{line[:cols]}{clear_eol}")
+                sys.stdout.flush()
+                time.sleep(2.0)
+    except KeyboardInterrupt:
+        print(f"\n{dim('Stopped watching.')}")
+    finally:
+        drain_stdin()
+
+
+def flow_config_transfer(store: JobStore) -> None:
+    header("Config Export / Import (Share Setup & Google Drive Auth)")
+    print("  1) Export config (Google Drive rclone credentials + tool settings)")
+    print("  2) Import config (from .wacfg file or WABCFG1:... transfer code)")
+    print("  0) Back")
+    sel = prompt("\nChoose an option", "0")
+    if sel == "0":
+        return
+
+    if sel == "1":
+        all_remotes = read_rclone_remotes()
+        selected_remotes: list[str] = []
+        include_rclone = False
+        if all_remotes:
+            print("\nDetected rclone remote(s) on this device:")
+            names = list(all_remotes.keys())
+            for i, name in enumerate(names, 1):
+                rtype = all_remotes[name].get("type", "unknown")
+                has_custom = "custom client_id" if all_remotes[name].get("client_id") else "default OAuth"
+                print(f"  {i}) {bold(name + ':')} ({rtype}, {has_custom})")
+            print(f"  {len(names) + 1}) Include ALL remotes")
+            print("  0) Export tool settings only (no rclone credentials)")
+            rsel = prompt("Select remote(s) to include", str(len(names) + 1))
+            if rsel == str(len(names) + 1):
+                selected_remotes = names
+                include_rclone = True
+            else:
+                try:
+                    idx = int(rsel)
+                    if 1 <= idx <= len(names):
+                        selected_remotes = [names[idx - 1]]
+                        include_rclone = True
+                except ValueError:
+                    pass
+        else:
+            print(yellow("\nNo rclone remotes found yet; exporting tool settings only."))
+
+        if include_rclone:
+            print(
+                yellow(
+                    "\n[SECURITY] Exported rclone credentials contain your Google Drive OAuth token & client_secret.\n"
+                    "           Setting a passphrase encrypts the bundle with PBKDF2-SHA256 + HMAC-SHA256."
+                )
+            )
+
+        passphrase = ""
+        if confirm("Encrypt config bundle with a passphrase? (Recommended)", True):
+            while True:
+                p1 = getpass.getpass("Enter export passphrase: ")
+                if not p1:
+                    print(yellow("Passphrase cannot be empty (or answer 'n' to skip encryption)."))
+                    continue
+                p2 = getpass.getpass("Confirm export passphrase: ")
+                if p1 != p2:
+                    print(red("Passphrases did not match. Try again."))
+                    continue
+                passphrase = p1
+                break
+
+        print("\nExport output format:")
+        print("  1) Save to .wacfg file (e.g. /sdcard/Download/wa-backup-config.wacfg)")
+        print("  2) Print compact copy-paste transfer code (WABCFG1:...)")
+        print("  3) Both file AND copy-paste transfer code")
+        out_mode = prompt("Choose export format", "1")
+
+        bundle = build_config_bundle(
+            passphrase=passphrase,
+            selected_remotes=selected_remotes if include_rclone else [],
+            include_rclone=include_rclone,
+            state_dir=store.db_path.parent,
+        )
+
+        if out_mode in ("1", "3"):
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            default_dir = Path("/sdcard/Download") if Path("/sdcard/Download").is_dir() else Path.home()
+            default_file = str(default_dir / f"wa-backup-config_{ts}.wacfg")
+            dest_path = prompt("Save config bundle to path", default_file)
+            try:
+                saved_path, _ = export_config_to_file(
+                    dest_path=dest_path,
+                    passphrase=passphrase,
+                    selected_remotes=selected_remotes if include_rclone else [],
+                    include_rclone=include_rclone,
+                    state_dir=store.db_path.parent,
+                )
+                print(green(f"\n[OK] Exported config bundle to: {saved_path}"))
+                print(dim("Transfer this file to your other phone (USB/ADB/Quick Share), then run Option 6 -> Import."))
+            except Exception as exc:
+                print(red(f"\n[ERROR] Export failed: {exc}"))
+
+        if out_mode in ("2", "3"):
+            code = encode_compact_transfer_code(bundle)
+            print(f"\n{green(bold('Copy-paste transfer code (keep private):'))}\n")
+            print(code)
+            print()
+
+        input(dim("Press Enter to continue..."))
+        return
+
+    if sel == "2":
+        print("\nImport source:")
+        print("  1) Import from .wacfg file path")
+        print("  2) Paste compact WABCFG1:... transfer code")
+        src_mode = prompt("Choose import source", "1")
+        raw_text = ""
+        if src_mode == "1":
+            default_hint = "/sdcard/Download/" if Path("/sdcard/Download").is_dir() else str(Path.home())
+            fpath = prompt(f"Path to .wacfg file (e.g. {default_hint}wa-backup-config_....wacfg)")
+            if not fpath:
+                return
+            p = Path(fpath).expanduser()
+            if not p.is_file():
+                print(red(f"File not found: {p}"))
+                return
+            raw_text = p.read_text(encoding="utf-8")
+        elif src_mode == "2":
+            raw_text = prompt("Paste WABCFG1:... transfer code")
+            if not raw_text:
+                return
+        else:
+            return
+
+        try:
+            bundle = parse_bundle_input(raw_text)
+        except ConfigBundleError as exc:
+            print(red(f"\n[ERROR] {exc}"))
+            input(dim("Press Enter to continue..."))
+            return
+
+        passphrase = ""
+        if bundle.get("encrypted"):
+            passphrase = getpass.getpass("Enter bundle passphrase: ")
+
+        try:
+            payload = unpack_config_bundle(bundle, passphrase=passphrase)
+        except ConfigBundleError as exc:
+            print(red(f"\n[ERROR] {exc}"))
+            input(dim("Press Enter to continue..."))
+            return
+
+        incoming_remotes = payload.get("rclone_remotes") or {}
+        print(f"\n{green('Bundle decoded successfully!')}")
+        print(f"  Exported from : {payload.get('source_host', 'unknown')} at {format_local_timestamp(str(payload.get('exported_at', '')))}")
+        if incoming_remotes:
+            print("  rclone remotes: " + ", ".join(f"{bold(n + ':')} ({kv.get('type', '?')})" for n, kv in incoming_remotes.items()))
+        else:
+            print("  rclone remotes: (none)")
+
+        existing = read_rclone_remotes()
+        conflicts = [n for n in incoming_remotes if n in existing]
+        overwrite = False
+        if conflicts:
+            overwrite = confirm(
+                yellow(f"Remote(s) {', '.join(conflicts)} already exist in rclone.conf. Overwrite them?"),
+                False,
+            )
+
+        if not confirm("Apply this configuration on this device now?", True):
+            return
+
+        res = apply_imported_config(
+            payload=payload,
+            overwrite_existing_remotes=overwrite,
+            state_dir=store.db_path.parent,
+        )
+        print(green("\n[OK] Configuration imported!"))
+        if res["rclone_backup_path"]:
+            print(f"  Previous rclone.conf backed up to: {res['rclone_backup_path']}")
+        if res["remotes_added"]:
+            print(f"  Remotes added   : {', '.join(res['remotes_added'])}")
+        if res["remotes_updated"]:
+            print(f"  Remotes updated : {', '.join(res['remotes_updated'])}")
+        if res["remotes_skipped"]:
+            print(yellow(f"  Remotes skipped : {', '.join(res['remotes_skipped'])}"))
+
+        if is_rclone_installed() and (res["remotes_added"] or res["remotes_updated"]):
+            verified = [n for n, _ in list_rclone_remotes()]
+            print(f"  rclone verifies : {', '.join(f'{n}:' for n in verified) or '(none)'}")
+
+        input(dim("\nPress Enter to continue..."))
+
+
 def _flow_self_update(update_info: UpdateInfo) -> bool:
     header("Update WA Backup Tool")
     print(f"  Current commit : {update_info.local_commit}")
@@ -920,9 +1343,13 @@ def run_interactive_menu(store: Optional[JobStore] = None) -> None:
     last_update_check = time.monotonic()
 
     while True:
+        drain_stdin()
         if (time.monotonic() - last_update_check) >= 300.0:
             update_info = check_for_update()
             last_update_check = time.monotonic()
+
+        active = get_active_run(store)
+        queued = store.list_queued_jobs()
 
         header(f"WA Backup Tool v{__version__}  (Lossless WhatsApp Local Migration)")
         detected = detect_whatsapp_folders()
@@ -931,8 +1358,18 @@ def run_interactive_menu(store: Optional[JobStore] = None) -> None:
         else:
             print(f"  WhatsApp path : {yellow('Not auto-detected')} (you can enter any path)")
 
-        jobs = store.list_jobs(limit=5)
-        incomplete = [j for j in jobs if j.status in ("PAUSED", "FAILED", "RUNNING")]
+        if active is not None:
+            print(f"  Active job    : {yellow(bold(_format_active_run(active)))}")
+        if queued:
+            print(f"  Queued jobs   : {cyan(f'{len(queued)} job(s) waiting in orchestrator queue')}")
+
+        jobs = store.list_jobs(limit=10)
+        incomplete = [
+            j
+            for j in jobs
+            if j.status in ("PAUSED", "FAILED", "RUNNING")
+            and (active is None or j.job_id != active.job_id)
+        ]
         if incomplete:
             print(f"  Resumable jobs: {yellow(f'{len(incomplete)} incomplete job(s) ready to resume')}")
 
@@ -947,6 +1384,9 @@ def run_interactive_menu(store: Optional[JobStore] = None) -> None:
         print("  3) Job History & Resume Incomplete Jobs")
         print("  4) WhatsApp Lossless Offline Restore Checklist")
         print("  5) Storage / Termux Permission Diagnostics")
+        print("  6) Config Export / Import (Share Setup & Google Drive Auth)")
+        if active is not None:
+            print(f"  {yellow(bold('w) Watch active job progress live'))}")
         if update_info and update_info.available:
             print(f"  {green(bold('u) Update wa-backup-tool to latest version'))}")
         print("  0) Exit")
@@ -964,6 +1404,10 @@ def run_interactive_menu(store: Optional[JobStore] = None) -> None:
             show_whatsapp_restore_guide()
         elif choice == "5":
             _run_diagnostics()
+        elif choice == "6":
+            flow_config_transfer(store)
+        elif choice == "w" and active is not None:
+            _flow_watch_active_job(store)
         elif choice == "u" and update_info and update_info.available:
             _flow_self_update(update_info)
         elif choice == "0":
