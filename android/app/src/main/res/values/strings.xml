@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WA Backup Tool</string>
+    <string name="channel_transfers">Active transfers</string>
+    <string name="channel_transfers_description">Progress of the running backup or restore</string>
+    <string name="channel_results">Transfer results</string>
+    <string name="channel_results_description">When a backup or restore finishes, pauses or fails</string>
+    <string name="action_pause">Pause</string>
+    <string name="notification_preparing">Preparing transfer…</string>
+</resources>

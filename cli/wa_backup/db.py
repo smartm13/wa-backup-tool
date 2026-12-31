@@ -38,7 +38,12 @@ class JobStore:
         with self._lock:
             conn = sqlite3.connect(str(self.db_path), timeout=30.0)
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL;")
+            db_str = str(self.db_path).replace("\\", "/")
+            # FUSE /sdcard storage does not reliably support WAL -shm mmap; use DELETE journal there
+            if db_str.startswith("/sdcard/") or db_str.startswith("/storage/"):
+                conn.execute("PRAGMA journal_mode=DELETE;")
+            else:
+                conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
             try:
                 with conn:

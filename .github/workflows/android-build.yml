@@ -1,0 +1,74 @@
+name: Android Build, Tests & Interop CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - "cli/**"
+      - "spec/**"
+      - ".github/workflows/android-build.yml"
+  pull_request:
+    paths:
+      - "android/**"
+      - "cli/**"
+      - "spec/**"
+      - ".github/workflows/android-build.yml"
+  workflow_dispatch:
+
+jobs:
+  android-build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (for CLI <-> Kotlin interop tests)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android 35 platform & build-tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Ensure gradlew is executable
+        run: chmod +x android/gradlew
+
+      - name: Run core JVM & Python CLI <-> Kotlin interop tests
+        working-directory: android
+        env:
+          WA_BACKUP_REQUIRE_PYTHON: "1"
+        run: ./gradlew :core:format:test :core:engine:test --stacktrace
+
+      - name: Build Debug APK, run Android Lint, and verify Release R8 build
+        working-directory: android
+        run: ./gradlew :app:assembleDebug :app:lintDebug :app:assembleRelease --stacktrace
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wa-backup-android-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

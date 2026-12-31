@@ -50,10 +50,11 @@ A backup produced by either tool can be verified and restored by the other.
   "source_device": "OnePlus Nord",
   "source_path": "/sdcard/Android/media/com.whatsapp/WhatsApp",
   "whatsapp_variant": "com.whatsapp",
-  "latest_msgstore": {
+    "latest_msgstore": {
     "rel_path": "Databases/msgstore.db.crypt14",
     "size": 128450560,
-    "mtime_iso": "2026-12-31T02:35:12+00:00"
+    "mtime_iso": "2026-12-31T02:35:12+00:00",
+    "mtime_epoch": 1798684512.0
   },
   "target_shard_bytes": 209715200,
   "total_files": 48210,
@@ -92,6 +93,7 @@ A backup produced by either tool can be verified and restored by the other.
   "state": "COMPLETE",
   "completed_at": "2026-12-31T21:04:19+05:30",
   "source_device": "OnePlus Nord",
+  "whatsapp_variant": "com.whatsapp",
   "total_files": 48210,
   "total_bytes": 25769803776,
   "shard_count": 124,

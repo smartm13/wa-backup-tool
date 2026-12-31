@@ -83,7 +83,9 @@ class TestRunnerLockAndQueue(unittest.TestCase):
                 "store = JobStore(sdir / 'jobs.db')\n"
                 "job = store.get_job('up_child001')\n"
                 "with hold_runner_lock(store, job=job):\n"
-                f"    Path({str(ready_file)!r}).write_text(str(os.getpid()))\n"
+                f"    tmp = Path({str(ready_file)!r} + '.tmp')\n"
+                "    tmp.write_text(str(os.getpid()))\n"
+                f"    os.replace(tmp, {str(ready_file)!r})\n"
                 f"    while not Path({str(stop_file)!r}).exists():\n"
                 "        time.sleep(0.05)\n"
             )

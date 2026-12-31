@@ -1,0 +1,42 @@
+{
+  "passphrase": "p\u00e4ss \u0928\u092e\u0938\u094d\u0924\u0947 \ud83d\udd11",
+  "salt_hex": "000102030405060708090a0b0c0d0e0f",
+  "nonce_hex": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+  "enc_key_hex": "b1114df9bb48c23dd9d080d5ffcd86bf312efb9078b5c47f7b53328df0f20242",
+  "mac_key_hex": "a81efce848c45fa7df3b4e5f48f35b18f3e221ba952685487a2e2fe59cf65de4",
+  "keystream_100_hex": "1a54fa3af5e3f994044424bfa959f76da33ab3f00642a17c82f72bd00866331cac3a5790d7affa838a82ff61077a871d8e7fb71b48853934a943fba1a100dc473f90f40841c092c65e563a86c5769e26acf044952c1c004d07e95c35b7da519fe56bbb03",
+  "payload": {
+    "format": "wa-backup-config",
+    "version": 1,
+    "exported_at": "2026-12-31T20:15:00+00:00",
+    "source_host": "golden-host",
+    "tool_settings": {
+      "default_provider": "gdrive",
+      "default_rclone_remote": "gdrive",
+      "default_master_dir": "WhatsApp Backups/\u092b\u093c\u094b\u0928",
+      "default_shard_mib": 200,
+      "max_parallel_jobs": 1
+    },
+    "rclone_remotes": {
+      "gdrive": {
+        "type": "drive",
+        "client_id": "id%20with%percent",
+        "scope": "drive.file",
+        "token": "{\"access_token\":\"ya29.fake%2F\",\"token_type\":\"Bearer\",\"refresh_token\":\"1//fake\",\"expiry\":\"2026-12-31T21:15:00.123456+05:30\"}",
+        "team_drive": ""
+      }
+    }
+  },
+  "envelope": {
+    "format": "wa-backup-config",
+    "version": 1,
+    "encrypted": true,
+    "kdf": "pbkdf2_hmac_sha256",
+    "iterations": 200000,
+    "salt": "AAECAwQFBgcICQoLDA0ODw==",
+    "nonce": "8PHy8/T19vf4+fr7/P3+/w==",
+    "mac": "llvfNwZX3Ip/p1PElK8V23A7Y+Vnh59yvrmosm7a6vw=",
+    "ciphertext": "Yo6Xaz6NOrQUuLHVDMWVSjsO5hNdMUlr1h3uwirWvXUci0FihUuFrFrUssRZLEzTgnMELCCYzAbpTpz4T6TmW/jCTal0u7om2rK3nWXYlOZnGGw1OoXMVHjDd2sZcGZRDwHmMGf2n0WMmuKVd6C3awerMM+oEQHOPG/5UhPMlW5VkYzJyqIginyb/Tq9ahp11yVFk9YwmkJ+khrm5ljXQfW02NcdxVsmIG/jpwlbxnyYNyg/xzoucAtGby1Drdf9oXeOwjF1DRWIa8BkkdlZGqetItOINTOLkEcr5PCFzQAd8N3ZXdethfbmPw8DemIvEmDHXG/tAXHh3l/rnlYHdyiDYfkRtqkbTsdzcqvOll/9suhqRARl5FWCdmYBHkTZhGN6wXHPEndzBDUT4XfDlwi9NagOaNjYHkLysbsE1UA46L6XCVkOeVgVlv3xkpojrG/089Zs1cwxiY0C4w=="
+  },
+  "transfer_code": "WABCFG1:eNolkkeTolAURv8LW-0iCYpVvUBytwQd8qaLKOERfIQndM1_H6y5m29zTp3N_cXyDjbRiJ0xFH3EUVJP_UfStXn5wPbYnMGh7FrsTO6xrE3g0o9Zip1HOGV7rE7zzerjbamfoomSn6GIKIbdvHLMYDRu5oCdKeJ9e2yIwLvC85LAo5t8eSSacOuuIk-YIvr83Ky2a5NsQ06Wupxwm-Tm_LDL4RG36B3-H9kqGwDAnBso9Gmtx3vSksD3yaVo_hjs3LZguGWGTTc0x4id0VtKyr7I4Ji93v2gY_1oZQ0T3pzpqrqi7rl_qsFkCiPVHQDJgp5QCb3Zd5KSkMvCmWQoQ2cY7uFVWu1Hq0tXQQhWPu7tfj3YrN14eCXYESCmY9dQ8JtuPT8AZtgqCiLNztddtRJTaggTJbyLSG10JadawtOb6dtNWYGOUAZ1fddJN9W0FJxxCksHHuPWwfq1PLVH2S4xbj-5qOhJcnHlmgtQU3_t6gI2DKj8W-4RlJGkL3doNAWvegTiV7sExvLAX2s3JfyoxAspwjTnOj8zUSWT4t3TotOlrlMQKs9s1EZTM2zzWksJZCxBXm98ejLo0E-zscjjxkInMWu0WWpE1VfwkffVggY4bEGgpkspBnl9H591bA_pmjxnEwCcG6bieefvgJE9IW2Ci1rbYaEYLPJVS2rT9SI69sHPRYBKzogeZmRUgVpflyEeJNLhD-yV9QW3NjP34YKZftV9V0EFJ05cOJAJepUBIRzej_H3H4Fr7uA="
+}

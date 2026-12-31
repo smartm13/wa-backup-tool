@@ -123,6 +123,12 @@ def _try_lock_fd(fd: int) -> bool:
     if fcntl is not None:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                # Also take POSIX byte-range lock so JVM FileChannel.tryLock sees CLI locks on Android
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0)
+            except OSError:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return False
             return True
         except OSError:
             return False
@@ -136,6 +142,10 @@ def _try_lock_fd(fd: int) -> bool:
 
 def _unlock_fd(fd: int) -> None:
     if fcntl is not None:
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_UN, 1, 0)
+        except OSError:
+            pass
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:

@@ -123,6 +123,8 @@ def scan_whatsapp_folder(
         top_bucket = rel_dir_posix.split("/", 1)[0] if rel_dir_posix else "(root)"
 
         for fname in filenames:
+            if fname.startswith(".wa_tmp_"):
+                continue
             full_path = os.path.join(dirpath, fname)
             rel_file = f"{rel_dir_posix}/{fname}" if rel_dir_posix else fname
             try:
