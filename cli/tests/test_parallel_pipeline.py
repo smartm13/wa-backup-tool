@@ -197,6 +197,26 @@ class TestParallelPipeline(unittest.TestCase):
                 (dst / Path(*f.rel_path.split("/"))).read_bytes(),
             )
 
+    def test_auto_scaling_default_mode_shuts_down_cleanly(self) -> None:
+        """Verify default max_workers=None (desired < max_packers / max_transfers) completes cleanly."""
+        store = JobStore(self.base / "jobs_auto.db")
+        scratch = self.base / "scratch_auto"
+        remote = SimulatedRemoteProvider(self.base / "remote_auto", delay_s=0.04)
+
+        scan = scan_whatsapp_folder(str(self.src))
+        up_orch = BackupOrchestrator(store, scratch_root=scratch)
+        job = up_orch.create_job(scan, remote, "WhatsAppBackups", "Nord", target_shard_bytes=20_000)
+
+        done_up = up_orch.run_job(job.job_id, provider=remote, max_workers=None)
+        self.assertEqual(done_up.status, "COMPLETED")
+
+        backups = remote.list_backups("WhatsAppBackups")
+        dn_orch = RestoreOrchestrator(store, scratch_root=scratch)
+        dn_job = dn_orch.create_job(backups[0], remote, "WhatsAppBackups", str(self.base / "auto_dst"))
+        done_dn, report = dn_orch.run_job(dn_job.job_id, provider=remote, max_workers=None)
+        self.assertEqual(done_dn.status, "COMPLETED")
+        self.assertTrue(report["ok"])
+
     def test_parallel_upload_failure_and_resume_recovery(self) -> None:
         store = JobStore(self.base / "jobs2.db")
         scratch = self.base / "scratch2"

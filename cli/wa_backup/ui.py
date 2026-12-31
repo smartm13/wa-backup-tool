@@ -44,6 +44,7 @@ from .scanner import (
     scan_whatsapp_folder,
 )
 from .tar_engine import SourceFileMissingError
+from .updater import UpdateInfo, apply_update, check_for_update, restart_self
 
 # ANSI styling helpers (gracefully disabled when output is not a TTY)
 USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
@@ -132,6 +133,50 @@ def _print_space_check(sc: SpaceCheck, label: str = "Storage Space Check") -> No
         print(f"  Available free     : {yellow('Unknown')} ({sc.note})")
 
 
+def format_progress_line(ev: JobProgressEvent, max_cols: int = 80) -> str:
+    """Build a single-line progress string guaranteed not to wrap past max_cols."""
+    width = max(40, max_cols)
+    if ev.phase in ("UPLOADING", "DOWNLOADING") and ev.message:
+        prefix = f"{ev.phase:<9s} {ev.shard_index}/{ev.total_shards} | "
+        avail = max(10, width - len(prefix))
+        raw = prefix + ev.message[:avail]
+        return raw[:width]
+
+    speed_str = f" {format_bytes(ev.speed_bps)}/s" if ev.speed_bps > 0 else ""
+    eta_str = ""
+    if ev.speed_bps > 0 and ev.total_bytes > ev.completed_bytes:
+        rem_s = int((ev.total_bytes - ev.completed_bytes) / ev.speed_bps)
+        mins, secs = divmod(rem_s, 60)
+        hrs, mins = divmod(mins, 60)
+        eta_str = f" ETA {hrs}h{mins:02d}m" if hrs else f" ETA {mins}m{secs:02d}s"
+
+    pct = (100.0 * ev.completed_bytes / ev.total_bytes) if ev.total_bytes > 0 else 100.0
+    pct = min(100.0, max(0.0, pct))
+    label = "AUTO" if ev.phase == "PIPELINE" else ev.phase
+    tail = f" | {ev.message}" if (ev.phase == "PIPELINE" and ev.message) else ""
+
+    # Choose bar width dynamically so the entire line always fits on one Termux row
+    core_no_bar = (
+        f"{label} {ev.shard_index}/{ev.total_shards} "
+        f"{pct:5.1f}% {format_bytes(ev.completed_bytes)}/{format_bytes(ev.total_bytes)}"
+        f"{speed_str}{eta_str}{tail}"
+    )
+    bar_room = width - len(core_no_bar) - 3
+    if bar_room >= 8:
+        bw = min(16, bar_room)
+        filled = int((pct / 100.0) * bw)
+        bar = "[" + ("#" * filled) + ("-" * (bw - filled)) + "] "
+    else:
+        bar = ""
+
+    raw = (
+        f"{label} {ev.shard_index}/{ev.total_shards} {bar}"
+        f"{pct:5.1f}% {format_bytes(ev.completed_bytes)}/{format_bytes(ev.total_bytes)}"
+        f"{speed_str}{eta_str}{tail}"
+    )
+    return raw[:width]
+
+
 def _make_progress_printer() -> callable:
     last_draw = [0.0]
 
@@ -141,39 +186,11 @@ def _make_progress_printer() -> callable:
             return
         last_draw[0] = now
 
-        if ev.phase in ("UPLOADING", "DOWNLOADING") and ev.message:
-            short_msg = ev.message[:92]
-            line = f"\r{cyan(ev.phase):11s} Shard {ev.shard_index}/{ev.total_shards} | {short_msg:<92s}"
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            return
-
-        bar = render_progress_bar(ev.completed_bytes, ev.total_bytes, width=18)
-        speed_str = f" | {format_bytes(ev.speed_bps)}/s" if ev.speed_bps > 0 else ""
-        eta_str = ""
-        if ev.speed_bps > 0 and ev.total_bytes > ev.completed_bytes:
-            rem_s = int((ev.total_bytes - ev.completed_bytes) / ev.speed_bps)
-            mins, secs = divmod(rem_s, 60)
-            hrs, mins = divmod(mins, 60)
-            eta_str = f" | ETA {hrs}h{mins:02d}m" if hrs else f" | ETA {mins}m{secs:02d}s"
-
-        if ev.phase == "PIPELINE":
-            status_tail = f" | {ev.message[:46]}" if ev.message else ""
-            line = (
-                f"\r{cyan('PARALLEL'):11s} Done {ev.shard_index}/{ev.total_shards} "
-                f"{bar} {format_bytes(ev.completed_bytes)}/{format_bytes(ev.total_bytes)}"
-                f"{speed_str}{eta_str}{status_tail}   "
-            )
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            return
-
-        line = (
-            f"\r{cyan(ev.phase):11s} Shard {ev.shard_index}/{ev.total_shards} "
-            f"{bar} {format_bytes(ev.completed_bytes)}/{format_bytes(ev.total_bytes)}"
-            f"{speed_str}{eta_str}   "
-        )
-        sys.stdout.write(line)
+        cols = shutil.get_terminal_size((80, 24)).columns - 1
+        plain = format_progress_line(ev, max_cols=cols)
+        clear_eol = "\033[K" if USE_COLOR else ""
+        pad = "" if USE_COLOR else " " * max(0, cols - len(plain))
+        sys.stdout.write(f"\r{plain}{pad}{clear_eol}")
         sys.stdout.flush()
         if ev.phase in ("SKIP", "FINALIZING", "VERIFYING"):
             print()
@@ -469,7 +486,7 @@ def flow_backup(store: JobStore) -> None:
 
     workers = choose_worker_count(provider, orch.scratch_root, max(shard_bytes, scan.largest_file_bytes))
     pipe_note = (
-        f"  Pipeline  : {workers} concurrent uploads + background packing (64M chunks)\n"
+        f"  Pipeline  : Auto-scaling (starts at {workers} uploaders + adaptive packers, 64M chunks)\n"
         if workers > 1
         else ""
     )
@@ -837,8 +854,30 @@ def show_whatsapp_restore_guide() -> None:
     input(dim("Press Enter to continue..."))
 
 
+def _flow_self_update(update_info: UpdateInfo) -> bool:
+    header("Update WA Backup Tool")
+    print(f"  Current commit : {update_info.local_commit}")
+    print(f"  Latest commit  : {green(update_info.remote_commit)} ({update_info.commits_behind} commit(s) behind)")
+    if update_info.summary_lines:
+        print("\n  What's new:")
+        for ln in update_info.summary_lines:
+            print(f"    - {ln}")
+    if not confirm("\nPull latest update and restart wa-backup now?", True):
+        return False
+    ok, msg = apply_update(update_info)
+    if ok:
+        print(green(f"\n[OK] {msg}. Restarting..."))
+        restart_self()
+        return True
+    print(red(f"\n[ERROR] {msg}"))
+    input(dim("Press Enter to continue..."))
+    return False
+
+
 def run_interactive_menu(store: Optional[JobStore] = None) -> None:
     store = store or JobStore()
+    update_info: Optional[UpdateInfo] = check_for_update()
+
     while True:
         header(f"WA Backup Tool v{__version__}  (Lossless WhatsApp Local Migration)")
         detected = detect_whatsapp_folders()
@@ -852,14 +891,22 @@ def run_interactive_menu(store: Optional[JobStore] = None) -> None:
         if incomplete:
             print(f"  Resumable jobs: {yellow(f'{len(incomplete)} incomplete job(s) ready to resume')}")
 
+        if update_info and update_info.available:
+            print(
+                f"  Update ready  : {green(bold(f'{update_info.commits_behind} new commit(s) available'))} "
+                f"({update_info.local_commit} -> {update_info.remote_commit})"
+            )
+
         print("\n  1) Backup WhatsApp Folder (Upload to Google Drive or Local Path)")
         print("  2) Restore WhatsApp Backup (Download to WhatsApp Path or Custom Path)")
         print("  3) Job History & Resume Incomplete Jobs")
         print("  4) WhatsApp Lossless Offline Restore Checklist")
         print("  5) Storage / Termux Permission Diagnostics")
+        if update_info and update_info.available:
+            print(f"  {green(bold('u) Update wa-backup-tool to latest version'))}")
         print("  0) Exit")
 
-        choice = prompt("\nChoose an option", "1")
+        choice = prompt("\nChoose an option", "1").lower()
         if choice == "1":
             flow_backup(store)
         elif choice == "2":
@@ -870,6 +917,8 @@ def run_interactive_menu(store: Optional[JobStore] = None) -> None:
             show_whatsapp_restore_guide()
         elif choice == "5":
             _run_diagnostics()
+        elif choice == "u" and update_info and update_info.available:
+            _flow_self_update(update_info)
         elif choice == "0":
             print("Goodbye!")
             return

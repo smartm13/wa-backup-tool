@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import DEFAULT_SHARD_BYTES, FORMAT_VERSION
+from .adaptive import AdaptiveController, is_rate_limit_message
 from .adb_fallback import save_adb_move_script
 from .db import DEFAULT_STATE_DIR, JobStore, utc_now_iso
 from .models import (
@@ -265,7 +266,9 @@ class BackupOrchestrator:
                         shards_with_status=shards_with_status,
                         shards_remote_dir=shards_remote_dir,
                         job_scratch=job_scratch,
-                        workers=workers,
+                        initial_workers=workers,
+                        fixed_workers=(max_workers is not None),
+                        max_shard_bytes=max_shard_raw,
                         already_done_bytes=already_done_bytes,
                         start_time=start_time,
                         progress_cb=progress_cb,
@@ -432,12 +435,14 @@ class BackupOrchestrator:
         shards_with_status: list[tuple[ShardInfo, str]],
         shards_remote_dir: str,
         job_scratch: Path,
-        workers: int,
+        initial_workers: int,
+        fixed_workers: bool,
+        max_shard_bytes: int,
         already_done_bytes: int,
         start_time: float,
         progress_cb: Optional[ProgressCallback],
     ) -> None:
-        """Pipeline: 1 background packer thread -> bounded queue(1) -> N parallel uploaders."""
+        """Adaptive pipeline: auto-scaled packer pool -> bounded queue(2) -> auto-scaled uploader pool."""
         total_shards = len(shards_with_status)
         pending: list[ShardInfo] = []
         done_count = 0
@@ -463,42 +468,53 @@ class BackupOrchestrator:
             return
 
         job_scratch.mkdir(parents=True, exist_ok=True)
-        # Queue size 1 bounds temp scratch to at most (workers + 1) shards on disk simultaneously
-        work_q: queue.Queue[Optional[tuple[ShardInfo, list[FileEntry], Path]]] = queue.Queue(maxsize=1)
+        avg_files = sum(s.file_count for s in pending) / max(1, len(pending))
+        init_packers = 2 if avg_files >= 400 else 1
+        max_transfers = initial_workers if fixed_workers else max(initial_workers, 6)
+        q_cap = 2
+
+        controller = AdaptiveController(
+            scratch_root=self.scratch_root,
+            max_shard_bytes=max_shard_bytes,
+            initial_packers=init_packers,
+            initial_transfers=initial_workers,
+            max_transfers=max_transfers,
+            queue_capacity=q_cap,
+        )
+
+        pending_q: queue.Queue[ShardInfo] = queue.Queue()
+        for s in pending:
+            pending_q.put(s)
+
+        work_q: queue.Queue[Optional[tuple[ShardInfo, list[FileEntry], Path]]] = queue.Queue(maxsize=q_cap)
         stop_event = threading.Event()
+        packers_done = threading.Event()
         state_lock = threading.Lock()
         first_error: list[BaseException] = []
         uploaded_session_bytes = [0]
         completed_shards = [done_count]
-        active_uploading: set[int] = set()
-        active_packing = [0]  # 0 means idle, else 1-based shard index
+        remaining_packers = [controller.max_packers]
 
         def _record_error(exc: BaseException) -> None:
             with state_lock:
                 if not first_error:
                     first_error.append(exc)
             stop_event.set()
+            controller.notify_all()
             term = getattr(provider, "terminate_active_transfers", None)
             if callable(term):
                 term()
 
-        def _emit_aggregate(phase: str, msg: str = "") -> None:
+        def _emit_aggregate(phase: str = "PIPELINE") -> None:
             if not progress_cb:
                 return
+            act_p, des_p, act_u, des_u = controller.snapshot()
             with state_lock:
                 elapsed = max(0.001, time.monotonic() - start_time)
                 done_b = already_done_bytes + uploaded_session_bytes[0]
                 spd = uploaded_session_bytes[0] / elapsed
                 done_s = completed_shards[0]
-                act_u = sorted(active_uploading)
-                act_p = active_packing[0]
-            if not msg:
-                parts = []
-                if act_u:
-                    parts.append(f"{len(act_u)} uploading ({','.join(f'#{i}' for i in act_u)})")
-                if act_p:
-                    parts.append(f"packing #{act_p}")
-                msg = " | ".join(parts) if parts else "working..."
+            msg = f"P:{act_p}/{des_p} U:{act_u}/{des_u} Q:{work_q.qsize()}"
             progress_cb(
                 JobProgressEvent(
                     phase=phase,
@@ -513,92 +529,125 @@ class BackupOrchestrator:
 
         def _packer_worker() -> None:
             try:
-                for shard in pending:
-                    if stop_event.is_set():
+                while not stop_event.is_set():
+                    if not controller.acquire_packer_slot(stop_event):
                         break
-                    shard_files = self.store.get_files_for_shard(job.job_id, shard.index)
-                    tar_dest = job_scratch / shard.filename
-                    with state_lock:
-                        active_packing[0] = shard.index + 1
-                    _emit_aggregate("PIPELINE")
-                    write_shard_tar(
-                        source_root=job.local_path,
-                        shard=shard,
-                        shard_files=shard_files,
-                        dest_tar_path=tar_dest,
-                    )
-                    with state_lock:
-                        active_packing[0] = 0
-
-                    handed_off = False
-                    while not stop_event.is_set():
+                    shard: Optional[ShardInfo] = None
+                    try:
                         try:
-                            work_q.put((shard, shard_files, tar_dest), timeout=0.2)
-                            handed_off = True
+                            shard = pending_q.get_nowait()
+                        except queue.Empty:
                             break
-                        except queue.Full:
-                            continue
-                    if not handed_off and tar_dest.exists():
-                        try:
-                            tar_dest.unlink()
-                        except OSError:
-                            pass
+                        shard_files = self.store.get_files_for_shard(job.job_id, shard.index)
+                        tar_dest = job_scratch / shard.filename
+                        _emit_aggregate()
+                        write_shard_tar(
+                            source_root=job.local_path,
+                            shard=shard,
+                            shard_files=shard_files,
+                            dest_tar_path=tar_dest,
+                        )
+                        handed_off = False
+                        waited_full = False
+                        while not stop_event.is_set():
+                            try:
+                                work_q.put((shard, shard_files, tar_dest), timeout=0.2)
+                                handed_off = True
+                                break
+                            except queue.Full:
+                                if not waited_full:
+                                    controller.record_backpressure()
+                                    waited_full = True
+                                continue
+                        if not handed_off and tar_dest.exists():
+                            try:
+                                tar_dest.unlink()
+                            except OSError:
+                                pass
+                            break
+                    finally:
+                        controller.release_packer_slot()
+                    if shard is None:
                         break
             except BaseException as exc:
                 _record_error(exc)
             finally:
                 with state_lock:
-                    active_packing[0] = 0
-                for _ in range(workers):
-                    while not stop_event.is_set():
-                        try:
-                            work_q.put(None, timeout=0.2)
-                            break
-                        except queue.Full:
-                            continue
+                    remaining_packers[0] -= 1
+                    is_last = remaining_packers[0] == 0
+                if is_last:
+                    packers_done.set()
+                    for _ in range(controller.max_transfers):
+                        while not stop_event.is_set():
+                            try:
+                                work_q.put(None, timeout=0.2)
+                                break
+                            except queue.Full:
+                                continue
 
         def _uploader_worker() -> None:
             while not stop_event.is_set():
-                try:
-                    item = work_q.get(timeout=0.2)
-                except queue.Empty:
-                    continue
-                if item is None:
+                if not controller.acquire_transfer_slot(stop_event):
                     break
-                shard, shard_files, tar_dest = item
-                remote_shard_path = provider.join(shards_remote_dir, shard.filename)
-                with state_lock:
-                    active_uploading.add(shard.index + 1)
-                _emit_aggregate("PIPELINE")
                 try:
-                    # Final verify_remote_shards audits every shard's size + MD5 in one lsjson call
-                    provider.upload_file(
-                        local_path=tar_dest,
-                        remote_path=remote_shard_path,
-                        expected_md5="",
-                        progress_cb=lambda _line: _emit_aggregate("PIPELINE"),
-                    )
-                    self.store.mark_shard_done(job.job_id, shard, updated_files=shard_files)
-                    with state_lock:
-                        uploaded_session_bytes[0] += shard.raw_bytes
-                        completed_shards[0] += 1
-                    _emit_aggregate("PIPELINE")
-                except BaseException as exc:
-                    if not stop_event.is_set():
-                        _record_error(exc)
-                finally:
-                    with state_lock:
-                        active_uploading.discard(shard.index + 1)
-                    if tar_dest.exists():
+                    item: Optional[tuple[ShardInfo, list[FileEntry], Path]] = None
+                    got_item = False
+                    starved_once = False
+                    while not stop_event.is_set():
                         try:
-                            tar_dest.unlink()
-                        except OSError:
-                            pass
+                            item = work_q.get(timeout=0.2)
+                            got_item = True
+                            break
+                        except queue.Empty:
+                            if packers_done.is_set() and work_q.empty():
+                                break
+                            if not starved_once:
+                                controller.record_starvation()
+                                starved_once = True
+                            continue
+                    if not got_item or item is None:
+                        break
+
+                    shard, shard_files, tar_dest = item
+                    remote_shard_path = provider.join(shards_remote_dir, shard.filename)
+                    _emit_aggregate()
+                    try:
+                        def _on_rclone_line(line: str) -> None:
+                            if is_rate_limit_message(line):
+                                controller.record_rate_limit()
+                            _emit_aggregate()
+
+                        provider.upload_file(
+                            local_path=tar_dest,
+                            remote_path=remote_shard_path,
+                            expected_md5="",
+                            progress_cb=_on_rclone_line,
+                        )
+                        self.store.mark_shard_done(job.job_id, shard, updated_files=shard_files)
+                        with state_lock:
+                            uploaded_session_bytes[0] += shard.raw_bytes
+                            completed_shards[0] += 1
+                        controller.record_shard_transferred(shard.raw_bytes)
+                        _emit_aggregate()
+                    except BaseException as exc:
+                        if is_rate_limit_message(str(exc)):
+                            controller.record_rate_limit()
+                        if not stop_event.is_set():
+                            _record_error(exc)
+                    finally:
+                        if tar_dest.exists():
+                            try:
+                                tar_dest.unlink()
+                            except OSError:
+                                pass
+                finally:
+                    controller.release_transfer_slot()
 
         threads: list[threading.Thread] = [
-            threading.Thread(target=_packer_worker, name="wa-packer", daemon=True)
+            threading.Thread(target=_packer_worker, name=f"wa-packer-{i}", daemon=True)
+            for i in range(controller.max_packers)
         ]
-        for idx in range(workers):
+        for idx in range(controller.max_transfers):
             threads.append(
                 threading.Thread(target=_uploader_worker, name=f"wa-uploader-{idx}", daemon=True)
             )
@@ -611,6 +660,7 @@ class BackupOrchestrator:
                     t.join(timeout=0.2)
         except KeyboardInterrupt:
             stop_event.set()
+            controller.notify_all()
             term = getattr(provider, "terminate_active_transfers", None)
             if callable(term):
                 term()
@@ -736,7 +786,9 @@ class RestoreOrchestrator:
                         shards_remote_dir=shards_remote_dir,
                         job_scratch=job_scratch,
                         dest_root=dest_root,
-                        workers=workers,
+                        initial_workers=workers,
+                        fixed_workers=(max_workers is not None),
+                        max_shard_bytes=max_shard_sz,
                         already_done_bytes=already_done_bytes,
                         start_time=start_time,
                         progress_cb=progress_cb,
@@ -880,12 +932,14 @@ class RestoreOrchestrator:
         shards_remote_dir: str,
         job_scratch: Path,
         dest_root: Path,
-        workers: int,
+        initial_workers: int,
+        fixed_workers: bool,
+        max_shard_bytes: int,
         already_done_bytes: int,
         start_time: float,
         progress_cb: Optional[ProgressCallback],
     ) -> None:
-        """Pipeline: N parallel downloaders (bounded scratch) -> sequential verified extractor."""
+        """Adaptive pipeline: auto-scaled parallel downloaders -> sequential verified extractor."""
         total_shards = len(shards_with_status)
         pending: list[ShardInfo] = []
         done_count = 0
@@ -911,18 +965,27 @@ class RestoreOrchestrator:
             return
 
         job_scratch.mkdir(parents=True, exist_ok=True)
+        max_transfers = initial_workers if fixed_workers else max(initial_workers, 6)
+        controller = AdaptiveController(
+            scratch_root=self.scratch_root,
+            max_shard_bytes=max_shard_bytes,
+            initial_packers=1,
+            max_packers=1,
+            initial_transfers=initial_workers,
+            max_transfers=max_transfers,
+            queue_capacity=2,
+        )
+
         pending_q: queue.Queue[ShardInfo] = queue.Queue()
         for s in pending:
             pending_q.put(s)
 
-        ready_q: queue.Queue[tuple[ShardInfo, Path]] = queue.Queue()
-        scratch_slots = threading.Semaphore(workers + 1)
+        ready_q: queue.Queue[tuple[ShardInfo, Path]] = queue.Queue(maxsize=2)
         stop_event = threading.Event()
         state_lock = threading.Lock()
         first_error: list[BaseException] = []
         restored_session_bytes = [0]
         completed_shards = [done_count]
-        active_dl: set[int] = set()
         active_extract = [0]
 
         def _record_error(exc: BaseException) -> None:
@@ -930,6 +993,7 @@ class RestoreOrchestrator:
                 if not first_error:
                     first_error.append(exc)
             stop_event.set()
+            controller.notify_all()
             term = getattr(provider, "terminate_active_transfers", None)
             if callable(term):
                 term()
@@ -937,18 +1001,14 @@ class RestoreOrchestrator:
         def _emit_aggregate() -> None:
             if not progress_cb:
                 return
+            _, _, act_d, des_d = controller.snapshot()
             with state_lock:
                 elapsed = max(0.001, time.monotonic() - start_time)
                 done_b = already_done_bytes + restored_session_bytes[0]
                 spd = restored_session_bytes[0] / elapsed
                 done_s = completed_shards[0]
-                act_d = sorted(active_dl)
                 act_e = active_extract[0]
-            parts = []
-            if act_d:
-                parts.append(f"{len(act_d)} downloading ({','.join(f'#{i}' for i in act_d)})")
-            if act_e:
-                parts.append(f"extracting #{act_e}")
+            ext_str = f" E:#{act_e}" if act_e else ""
             progress_cb(
                 JobProgressEvent(
                     phase="PIPELINE",
@@ -956,53 +1016,64 @@ class RestoreOrchestrator:
                     total_shards=total_shards,
                     completed_bytes=done_b,
                     total_bytes=job.total_bytes,
-                    message=" | ".join(parts) if parts else "working...",
+                    message=f"D:{act_d}/{des_d} Q:{ready_q.qsize()}{ext_str}",
                     speed_bps=spd,
                 )
             )
 
         def _dl_worker() -> None:
             while not stop_event.is_set():
+                if not controller.acquire_transfer_slot(stop_event):
+                    return
                 try:
-                    shard = pending_q.get_nowait()
-                except queue.Empty:
-                    return
-                acquired = False
-                while not stop_event.is_set():
-                    if scratch_slots.acquire(timeout=0.2):
-                        acquired = True
-                        break
-                if not acquired:
-                    return
-                local_tar = job_scratch / shard.filename
-                remote_shard_path = provider.join(shards_remote_dir, shard.filename)
-                with state_lock:
-                    active_dl.add(shard.index + 1)
-                _emit_aggregate()
-                try:
-                    provider.download_file(
-                        remote_path=remote_shard_path,
-                        local_path=local_tar,
-                        progress_cb=lambda _line: _emit_aggregate(),
-                    )
-                    ready_q.put((shard, local_tar))
-                except BaseException as exc:
-                    scratch_slots.release()
-                    if local_tar.exists():
-                        try:
-                            local_tar.unlink()
-                        except OSError:
-                            pass
-                    if not stop_event.is_set():
-                        _record_error(exc)
-                    return
+                    try:
+                        shard = pending_q.get_nowait()
+                    except queue.Empty:
+                        return
+                    local_tar = job_scratch / shard.filename
+                    remote_shard_path = provider.join(shards_remote_dir, shard.filename)
+                    _emit_aggregate()
+                    try:
+                        def _on_dl_line(line: str) -> None:
+                            if is_rate_limit_message(line):
+                                controller.record_rate_limit()
+                            _emit_aggregate()
+
+                        provider.download_file(
+                            remote_path=remote_shard_path,
+                            local_path=local_tar,
+                            progress_cb=_on_dl_line,
+                        )
+                        handed_off = False
+                        while not stop_event.is_set():
+                            try:
+                                ready_q.put((shard, local_tar), timeout=0.2)
+                                handed_off = True
+                                break
+                            except queue.Full:
+                                continue
+                        if not handed_off and local_tar.exists():
+                            try:
+                                local_tar.unlink()
+                            except OSError:
+                                pass
+                    except BaseException as exc:
+                        if is_rate_limit_message(str(exc)):
+                            controller.record_rate_limit()
+                        if local_tar.exists():
+                            try:
+                                local_tar.unlink()
+                            except OSError:
+                                pass
+                        if not stop_event.is_set():
+                            _record_error(exc)
+                        return
                 finally:
-                    with state_lock:
-                        active_dl.discard(shard.index + 1)
+                    controller.release_transfer_slot()
 
         dl_threads = [
             threading.Thread(target=_dl_worker, name=f"wa-dl-{i}", daemon=True)
-            for i in range(workers)
+            for i in range(controller.max_transfers)
         ]
         for t in dl_threads:
             t.start()
@@ -1036,6 +1107,7 @@ class RestoreOrchestrator:
                     with state_lock:
                         restored_session_bytes[0] += shard.raw_bytes
                         completed_shards[0] += 1
+                    controller.record_shard_transferred(shard.raw_bytes)
                     _emit_aggregate()
                 finally:
                     with state_lock:
@@ -1045,9 +1117,9 @@ class RestoreOrchestrator:
                             local_tar.unlink()
                         except OSError:
                             pass
-                    scratch_slots.release()
         except KeyboardInterrupt:
             stop_event.set()
+            controller.notify_all()
             term = getattr(provider, "terminate_active_transfers", None)
             if callable(term):
                 term()
@@ -1057,6 +1129,7 @@ class RestoreOrchestrator:
             raise
         except BaseException:
             stop_event.set()
+            controller.notify_all()
             term = getattr(provider, "terminate_active_transfers", None)
             if callable(term):
                 term()
