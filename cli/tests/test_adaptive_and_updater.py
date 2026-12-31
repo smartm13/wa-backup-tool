@@ -12,7 +12,7 @@ from unittest.mock import patch
 from wa_backup.adaptive import AdaptiveController, is_rate_limit_message
 from wa_backup.engine import JobProgressEvent
 from wa_backup.models import format_local_timestamp
-from wa_backup.ui import format_progress_line
+from wa_backup.ui import _make_progress_printer, format_progress_line
 from wa_backup.updater import UpdateInfo, apply_update, check_for_update
 
 
@@ -202,6 +202,49 @@ class TestUpdaterAndTicker(unittest.TestCase):
         )
         self.assertEqual(format_local_timestamp(""), "-")
         self.assertEqual(format_local_timestamp("not-a-date"), "not-a-date")
+
+    def test_skip_summary_line_and_thread_safe_printer(self) -> None:
+        import io
+        import threading
+
+        skip_ev = JobProgressEvent(
+            phase="SKIP",
+            shard_index=80,
+            total_shards=97,
+            completed_bytes=20 * 1024**3,
+            total_bytes=24 * 1024**3,
+            message="Skipped 80 already-completed shard(s)",
+        )
+        line = format_progress_line(skip_ev, max_cols=78)
+        self.assertLessEqual(len(line), 78)
+        self.assertIn("SKIP  80/97", line)
+
+        buf = io.StringIO()
+        printer = _make_progress_printer()
+        with patch("sys.stdout", buf):
+            threads = []
+            for i in range(4):
+                t = threading.Thread(
+                    target=lambda idx=i: printer(
+                        JobProgressEvent(
+                            phase="FINALIZING",
+                            shard_index=97,
+                            total_shards=97,
+                            completed_bytes=100,
+                            total_bytes=100,
+                            message=f"done-{idx}",
+                        )
+                    )
+                )
+                threads.append(t)
+                t.start()
+            for t in threads:
+                t.join()
+
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 4)
+        for ln in lines:
+            self.assertTrue(ln.startswith("FINALIZING 97/97"))
 
 
 if __name__ == "__main__":

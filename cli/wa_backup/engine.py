@@ -450,19 +450,20 @@ class BackupOrchestrator:
         for shard, status in shards_with_status:
             if status == "DONE":
                 done_count += 1
-                if progress_cb:
-                    progress_cb(
-                        JobProgressEvent(
-                            phase="SKIP",
-                            shard_index=shard.index + 1,
-                            total_shards=total_shards,
-                            completed_bytes=already_done_bytes,
-                            total_bytes=job.total_bytes,
-                            message=f"Skipping already completed {shard.filename}",
-                        )
-                    )
             else:
                 pending.append(shard)
+
+        if done_count > 0 and progress_cb:
+            progress_cb(
+                JobProgressEvent(
+                    phase="SKIP",
+                    shard_index=done_count,
+                    total_shards=total_shards,
+                    completed_bytes=already_done_bytes,
+                    total_bytes=job.total_bytes,
+                    message=f"Skipped {done_count} already-completed shard(s)",
+                )
+            )
 
         if not pending:
             return
@@ -947,19 +948,20 @@ class RestoreOrchestrator:
         for shard, status in shards_with_status:
             if status == "DONE":
                 done_count += 1
-                if progress_cb:
-                    progress_cb(
-                        JobProgressEvent(
-                            phase="SKIP",
-                            shard_index=shard.index + 1,
-                            total_shards=total_shards,
-                            completed_bytes=already_done_bytes,
-                            total_bytes=job.total_bytes,
-                            message=f"Skipping already restored {shard.filename}",
-                        )
-                    )
             else:
                 pending.append(shard)
+
+        if done_count > 0 and progress_cb:
+            progress_cb(
+                JobProgressEvent(
+                    phase="SKIP",
+                    shard_index=done_count,
+                    total_shards=total_shards,
+                    completed_bytes=already_done_bytes,
+                    total_bytes=job.total_bytes,
+                    message=f"Skipped {done_count} already-restored shard(s)",
+                )
+            )
 
         if not pending:
             return

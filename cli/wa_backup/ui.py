@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -144,6 +145,10 @@ def _print_space_check(sc: SpaceCheck, label: str = "Storage Space Check") -> No
 def format_progress_line(ev: JobProgressEvent, max_cols: int = 80) -> str:
     """Build a single-line progress string guaranteed not to wrap past max_cols."""
     width = max(40, max_cols)
+    if ev.phase == "SKIP" and ev.message:
+        raw = f"SKIP  {ev.shard_index}/{ev.total_shards} | {ev.message} ({format_bytes(ev.completed_bytes)}/{format_bytes(ev.total_bytes)})"
+        return raw[:width]
+
     if ev.phase in ("UPLOADING", "DOWNLOADING") and ev.message:
         prefix = f"{ev.phase:<9s} {ev.shard_index}/{ev.total_shards} | "
         avail = max(10, width - len(prefix))
@@ -186,22 +191,31 @@ def format_progress_line(ev: JobProgressEvent, max_cols: int = 80) -> str:
 
 
 def _make_progress_printer() -> callable:
+    print_lock = threading.Lock()
     last_draw = [0.0]
+    on_inline_row = [False]
 
     def _cb(ev: JobProgressEvent) -> None:
-        now = time.monotonic()
-        if ev.phase in ("PACKING", "EXTRACTING", "PIPELINE") and (now - last_draw[0]) < 0.25:
-            return
-        last_draw[0] = now
+        with print_lock:
+            now = time.monotonic()
+            if ev.phase in ("PACKING", "EXTRACTING", "PIPELINE") and (now - last_draw[0]) < 0.25:
+                return
+            last_draw[0] = now
 
-        cols = shutil.get_terminal_size((80, 24)).columns - 1
-        plain = format_progress_line(ev, max_cols=cols)
-        clear_eol = "\033[K" if USE_COLOR else ""
-        pad = "" if USE_COLOR else " " * max(0, cols - len(plain))
-        sys.stdout.write(f"\r{plain}{pad}{clear_eol}")
-        sys.stdout.flush()
-        if ev.phase in ("SKIP", "FINALIZING", "VERIFYING"):
-            print()
+            cols = shutil.get_terminal_size((80, 24)).columns - 1
+            plain = format_progress_line(ev, max_cols=cols)
+            clear_eol = "\033[K" if USE_COLOR else ""
+            pad = "" if USE_COLOR else " " * max(0, cols - len(plain))
+
+            if ev.phase in ("SKIP", "FINALIZING", "VERIFYING"):
+                prefix = "\n" if on_inline_row[0] else ""
+                sys.stdout.write(f"{prefix}{plain}{clear_eol}\n")
+                sys.stdout.flush()
+                on_inline_row[0] = False
+            else:
+                sys.stdout.write(f"\r{plain}{pad}{clear_eol}")
+                sys.stdout.flush()
+                on_inline_row[0] = True
 
     return _cb
 
@@ -671,8 +685,8 @@ def flow_restore(store: JobStore) -> None:
     _print_space_check(sc, label="Restore Destination Space Check (files + largest shard scratch)")
     if not sc.sufficient:
         if pending_existing_action == "delete":
-            print(yellow("  (Note: Deleting the existing folder below may free enough space.)"))
-        if not confirm(red("Destination currently reports insufficient free space! Continue anyway?"), False):
+            print(yellow("  (Deleting the existing WhatsApp folder next will free its space before restoring.)"))
+        elif not confirm(red("Destination currently reports insufficient free space! Continue anyway?"), False):
             return
 
     # Now execute any confirmed existing-folder action
@@ -682,8 +696,14 @@ def flow_restore(store: JobStore) -> None:
         shutil.move(dest_dir, str(bak_target))
         print(green(f"  Moved old folder safely to: {bak_target}"))
     elif pending_existing_action == "delete":
+        print(yellow(f"  Deleting old folder {dest_dir} ..."))
         shutil.rmtree(dest_dir)
-        print(yellow(f"  Deleted old folder: {dest_dir}"))
+        print(green(f"  Deleted old folder: {dest_dir}"))
+        sc_after = check_local_space(dest_dir, chosen.total_bytes + scratch_extra)
+        _print_space_check(sc_after, label="Space Check After Cleanup")
+        if not sc_after.sufficient:
+            if not confirm(red("Still insufficient free space after cleanup! Continue anyway?"), False):
+                return
 
     orch = RestoreOrchestrator(store)
     try:
@@ -699,11 +719,20 @@ def flow_restore(store: JobStore) -> None:
         print(red(f"Could not initialize restore job: {exc}"))
         return
 
+    dl_workers = choose_worker_count(
+        provider, orch.scratch_root, max(DEFAULT_SHARD_BYTES, chosen.largest_shard_bytes)
+    )
+    dl_pipe_note = (
+        f"  Pipeline    : Auto-scaling (starts at {dl_workers} downloaders + verified extractor)\n"
+        if dl_workers > 1
+        else ""
+    )
     print(
         f"\n{green('Created resumable restore job')} {bold(job.job_id)}\n"
         f"  Backup      : {bold(job.backup_id)}\n"
         f"  Destination : {bold(job.local_path)}\n"
         f"  Shards      : {job.total_shards} ({format_bytes(job.total_bytes)})\n"
+        f"{dl_pipe_note}"
         f"  {dim('Press Ctrl+C anytime to pause cleanly — resume later from Job History.')}\n"
     )
 
@@ -888,8 +917,13 @@ def _flow_self_update(update_info: UpdateInfo) -> bool:
 def run_interactive_menu(store: Optional[JobStore] = None) -> None:
     store = store or JobStore()
     update_info: Optional[UpdateInfo] = check_for_update()
+    last_update_check = time.monotonic()
 
     while True:
+        if (time.monotonic() - last_update_check) >= 300.0:
+            update_info = check_for_update()
+            last_update_check = time.monotonic()
+
         header(f"WA Backup Tool v{__version__}  (Lossless WhatsApp Local Migration)")
         detected = detect_whatsapp_folders()
         if detected:
@@ -917,7 +951,9 @@ def run_interactive_menu(store: Optional[JobStore] = None) -> None:
             print(f"  {green(bold('u) Update wa-backup-tool to latest version'))}")
         print("  0) Exit")
 
-        choice = prompt("\nChoose an option", "1").lower()
+        choice = prompt("\nChoose an option").lower()
+        if not choice:
+            continue
         if choice == "1":
             flow_backup(store)
         elif choice == "2":
