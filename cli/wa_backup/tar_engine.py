@@ -237,8 +237,12 @@ def extract_shard_tar(
     expected_sha256: str = "",
     expected_file_hashes: Optional[dict[str, str]] = None,
     byte_progress_cb: Optional[Callable[[int], None]] = None,
+    skip_rel_paths: Optional[set[str]] = None,
 ) -> tuple[int, int]:
     """Verify shard SHA-256 (if provided) and safely extract all files, preserving mtime.
+
+    Files whose normalized POSIX relative path appears in `skip_rel_paths` are skipped
+    without touching any existing file at the destination (used by Merge Mode).
 
     Returns (extracted_file_count, extracted_bytes).
     """
@@ -266,6 +270,8 @@ def extract_shard_tar(
                 continue
 
             rel_posix = member.name.replace("\\", "/").lstrip("/")
+            if skip_rel_paths and rel_posix in skip_rel_paths:
+                continue
             target = _safe_target_path(dst_root, rel_posix)
             target.parent.mkdir(parents=True, exist_ok=True)
 

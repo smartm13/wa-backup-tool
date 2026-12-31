@@ -32,8 +32,12 @@ from .db import JobStore
 from .engine import (
     BackupOrchestrator,
     JobProgressEvent,
+    MergeImpact,
     RestoreOrchestrator,
+    analyze_merge_impact,
     choose_worker_count,
+    load_verified_manifest,
+    scan_existing_tree_metadata,
     verify_restored_files,
 )
 from .models import (
@@ -702,6 +706,8 @@ def flow_restore(store: JobStore) -> None:
     use_staging_adb = False
     dest_dir = ""
     pending_existing_action = ""
+    merge_impact: Optional[MergeImpact] = None
+    preloaded_manifest: Optional[dict] = None
 
     if dest_mode == "1":
         dest_dir = target_wa_dest
@@ -711,26 +717,10 @@ def flow_restore(store: JobStore) -> None:
             print(green(f"  [OK] {msg}"))
             existing = Path(dest_dir)
             if existing.is_dir() and any(existing.iterdir()):
-                print(yellow(f"\n  [!] Existing files found inside {dest_dir}!"))
-                print(
-                    yellow(
-                        "      Note: Moving/keeping the old folder requires free space for BOTH copies.\n"
-                        "      On Android 13+, uninstalling WhatsApp can wipe files left inside Android/media/com.whatsapp/."
-                    )
+                pending_existing_action, merge_impact, preloaded_manifest = _prompt_existing_folder_action(
+                    dest_dir, chosen, provider
                 )
-                print("      1) Move existing folder safely to /sdcard/Download/WhatsApp.bak_<timestamp>")
-                print("      2) Delete existing folder first (ONLY if already safely backed up!)")
-                print("      0) Cancel")
-                ex_choice = prompt("Choose how to handle existing WhatsApp folder", "1")
-                if ex_choice == "0":
-                    return
-                elif ex_choice == "1":
-                    pending_existing_action = "move_outside"
-                elif ex_choice == "2":
-                    if not confirm(red(f"PERMANENTLY delete existing {dest_dir} before restoring?"), False):
-                        return
-                    pending_existing_action = "delete"
-                else:
+                if pending_existing_action == "cancel":
                     return
         else:
             print(red(f"  [BLOCKED] Direct write failed: {msg}"))
@@ -746,6 +736,13 @@ def flow_restore(store: JobStore) -> None:
             return
         folder_leaf = Path(target_wa_dest).name
         dest_dir = str(Path(picked) / folder_leaf) if not picked.rstrip("/\\").endswith(folder_leaf) else picked
+        existing = Path(dest_dir)
+        if existing.is_dir() and any(existing.iterdir()):
+            pending_existing_action, merge_impact, preloaded_manifest = _prompt_existing_folder_action(
+                dest_dir, chosen, provider
+            )
+            if pending_existing_action == "cancel":
+                return
 
     elif dest_mode == "3":
         use_staging_adb = True
@@ -765,8 +762,15 @@ def flow_restore(store: JobStore) -> None:
     else:
         scratch_extra = 50 * 1024 * 1024
 
-    sc = check_local_space(dest_dir, chosen.total_bytes + scratch_extra)
-    _print_space_check(sc, label="Restore Destination Space Check (files + largest shard scratch)")
+    if merge_impact is not None:
+        needed_bytes = merge_impact.net_extra_bytes + (scratch_extra if merge_impact.shards_to_download > 0 else 0)
+        space_label = "Merge Restore Space Check (net new/larger files + shard scratch)"
+    else:
+        needed_bytes = chosen.total_bytes + scratch_extra
+        space_label = "Restore Destination Space Check (files + largest shard scratch)"
+
+    sc = check_local_space(dest_dir, needed_bytes)
+    _print_space_check(sc, label=space_label)
     if not sc.sufficient:
         if pending_existing_action == "delete":
             print(yellow("  (Deleting the existing WhatsApp folder next will free its space before restoring.)"))
@@ -798,6 +802,9 @@ def flow_restore(store: JobStore) -> None:
             local_dest_dir=dest_dir,
             use_staging_adb=use_staging_adb,
             final_whatsapp_dest=target_wa_dest,
+            merge_strategy=merge_impact.strategy if merge_impact else "",
+            skip_rel_paths=merge_impact.skip_rel_paths_set if merge_impact else None,
+            preloaded_manifest=preloaded_manifest,
         )
     except Exception as exc:
         print(red(f"Could not initialize restore job: {exc}"))
@@ -811,13 +818,24 @@ def flow_restore(store: JobStore) -> None:
         if dl_workers > 1
         else ""
     )
+    merge_note = ""
+    if merge_impact is not None:
+        sname = "Override by Name" if merge_impact.strategy == "override_name" else "Override by Date"
+        merge_note = (
+            f"  Merge mode  : {bold(sname)} "
+            f"(+{len(merge_impact.will_add):,} add, ~{len(merge_impact.will_override):,} override, "
+            f"={len(merge_impact.will_skip):,} skip, .{len(merge_impact.untouched_existing):,} untouched)\n"
+        )
     _remember_provider_prefs(store, provider, master_dir)
 
     print(
         f"\n{green('Created resumable restore job')} {bold(job.job_id)}\n"
         f"  Backup      : {bold(job.backup_id)}\n"
         f"  Destination : {bold(job.local_path)}\n"
-        f"  Shards      : {job.total_shards} ({format_bytes(job.total_bytes)})\n"
+        f"  Shards      : {job.total_shards} ({format_bytes(job.total_bytes)})"
+        + (f" — {job.total_shards - job.completed_shards} shard(s) to download" if job.completed_shards else "")
+        + "\n"
+        f"{merge_note}"
         f"{dl_pipe_note}"
         f"  {dim('Press Ctrl+C anytime to pause cleanly — resume later from Job History.')}\n"
     )
@@ -825,6 +843,159 @@ def flow_restore(store: JobStore) -> None:
     ok = _execute_job_with_orchestrator(store, job, provider=provider)
     if ok and confirm("\nShow the step-by-step WhatsApp Offline Restore Checklist now?", True):
         show_whatsapp_restore_guide()
+
+
+def _print_merge_impact_block(title: str, impact: MergeImpact) -> None:
+    print(f"\n  {bold(cyan(title))}")
+    print(f"    + Added (new from backup)      : {green(f'{len(impact.will_add):,}')} file(s) ({format_bytes(impact.will_add_bytes)})")
+    print(f"    ~ Overridden (backup replaces) : {yellow(f'{len(impact.will_override):,}')} file(s) ({format_bytes(impact.will_override_bytes)})")
+    skip_detail = ""
+    if impact.strategy == "override_date" and impact.will_skip:
+        skip_detail = f" [{impact.skipped_newer_count:,} newer on device, {impact.skipped_identical_count:,} identical date & size]"
+    print(f"    = Skipped (kept existing)      : {cyan(f'{len(impact.will_skip):,}')} file(s) ({format_bytes(impact.will_skip_bytes)}){skip_detail}")
+    print(f"    . Untouched (only on device)   : {dim(f'{len(impact.untouched_existing):,}')} file(s) ({format_bytes(impact.untouched_existing_bytes)})")
+    print(
+        f"    -> Shards to download          : {bold(f'{impact.shards_to_download}/{impact.total_shards}')}  |  "
+        f"Est. extra disk needed: {bold(format_bytes(impact.net_extra_bytes))}"
+    )
+    if impact.skipped_db_files:
+        print(
+            yellow(
+                f"    [!] Warning: {len(impact.skipped_db_files)} database/backup file(s) have a newer date on device and would be SKIPPED\n"
+                f"        (e.g. {', '.join(impact.skipped_db_files[:3])}). If you want backup chats, use Override by Name!"
+            )
+        )
+
+
+def _print_bucket_samples(impact: MergeImpact, sample_limit: int = 12) -> None:
+    label = "Override by Name" if impact.strategy == "override_name" else "Override by Date"
+    header(f"Sample Files by Bucket — {label}")
+    buckets = [
+        ("Added (new from backup)", impact.will_add, green),
+        ("Overridden (backup replaces existing)", impact.will_override, yellow),
+        ("Skipped (existing kept as-is)", impact.will_skip, cyan),
+        ("Untouched (only on device, not in backup)", impact.untouched_existing, dim),
+    ]
+    for title, items, color_fn in buckets:
+        print(f"\n  {bold(title)} — {len(items):,} total:")
+        if not items:
+            print(dim("    (none)"))
+            continue
+        for rel in items[:sample_limit]:
+            print(f"    {color_fn(rel)}")
+        if len(items) > sample_limit:
+            print(dim(f"    ... and {len(items) - sample_limit:,} more"))
+    print()
+
+
+def _flow_merge_preview(
+    dest_dir: str,
+    backup: BackupSummary,
+    provider: StorageProvider,
+) -> Optional[tuple[MergeImpact, dict]]:
+    """Run dry-run tree comparison between existing destination and backup manifest."""
+    print(f"\nRunning quick merge impact test against {dest_dir} ...")
+    try:
+        with suppress_tty_input():
+            manifest = load_verified_manifest(backup, provider)
+            backup_files = [FileEntry.from_dict(f) for f in manifest.get("files", [])]
+            total_shards = len(manifest.get("shards", []))
+            existing_map = scan_existing_tree_metadata(dest_dir)
+    except Exception as exc:
+        drain_stdin()
+        print(red(f"Could not run merge impact preview: {exc}"))
+        return None
+
+    impact_name = analyze_merge_impact(existing_map, backup_files, "override_name", total_shards=total_shards)
+    impact_date = analyze_merge_impact(existing_map, backup_files, "override_date", total_shards=total_shards)
+
+    while True:
+        header("Merge Strategy Impact Preview (Dry Run)")
+        print(
+            f"  Existing folder : {bold(dest_dir)} ({len(existing_map):,} file(s))\n"
+            f"  Selected backup : {bold(backup.backup_id)} ({len(backup_files):,} file(s))"
+        )
+        _print_merge_impact_block("Option 1 — Override by Name (backup always overwrites matching paths)", impact_name)
+        _print_merge_impact_block("Option 2 — Override by Date (keeps newer / identical existing files)", impact_date)
+
+        print("\n  1) Use: Override by Name (regardless of existing file date)")
+        print("  2) Use: Override by Date (keep newer existing files)")
+        print("  s) Inspect sample file paths from each bucket")
+        print("  0) Cancel")
+        msel = prompt("\nSelect merge strategy").lower()
+        if msel == "0" or not msel:
+            if msel == "0":
+                return None
+            continue
+        if msel == "s":
+            which = prompt("Show samples for which strategy? (1=Override by Name, 2=Override by Date)", "2")
+            if which == "1":
+                _print_bucket_samples(impact_name)
+            elif which == "2":
+                _print_bucket_samples(impact_date)
+            input(dim("Press Enter to return to Merge Strategy preview..."))
+            continue
+        if msel in ("1", "2"):
+            chosen_impact = impact_name if msel == "1" else impact_date
+            strat_label = "Override by Name" if msel == "1" else "Override by Date"
+            print(
+                f"\n  Selected: {bold(strat_label)} -> "
+                f"+{len(chosen_impact.will_add):,} add, "
+                f"~{len(chosen_impact.will_override):,} override, "
+                f"={len(chosen_impact.will_skip):,} skip, "
+                f".{len(chosen_impact.untouched_existing):,} untouched "
+                f"({chosen_impact.shards_to_download}/{chosen_impact.total_shards} shards to download)"
+            )
+            if chosen_impact.skipped_db_files:
+                print(
+                    yellow(
+                        f"  [!] Note: {len(chosen_impact.skipped_db_files)} Databases/Backups file(s) will be skipped because local date is newer."
+                    )
+                )
+            if confirm(f"Confirm merge using '{strat_label}'?", True):
+                return chosen_impact, manifest
+            continue
+
+
+def _prompt_existing_folder_action(
+    dest_dir: str,
+    backup: BackupSummary,
+    provider: StorageProvider,
+) -> tuple[str, Optional[MergeImpact], Optional[dict]]:
+    """
+    When destination already contains files, ask user how to proceed:
+      - merge (with dry-run impact preview & Override by Name / Override by Date)
+      - move_outside
+      - delete
+      - cancel
+    """
+    print(yellow(f"\n  [!] Existing files found inside {dest_dir}!"))
+    print(
+        yellow(
+            "      Note: Moving/keeping the old folder requires free space for BOTH copies.\n"
+            "      On Android 13+, uninstalling WhatsApp can wipe files left inside Android/media/com.whatsapp/."
+        )
+    )
+    print("      1) Merge with existing folder (Override by Name / Override by Date + Impact Preview)")
+    print("      2) Move existing folder safely to /sdcard/Download/WhatsApp.bak_<timestamp>")
+    print("      3) Delete existing folder first (ONLY if already safely backed up!)")
+    print("      0) Cancel")
+    ex_choice = prompt("Choose how to handle existing WhatsApp folder", "1")
+    if ex_choice == "0":
+        return "cancel", None, None
+    if ex_choice == "1":
+        res = _flow_merge_preview(dest_dir, backup, provider)
+        if res is None:
+            return "cancel", None, None
+        impact, manifest = res
+        return "merge", impact, manifest
+    if ex_choice == "2":
+        return "move_outside", None, None
+    if ex_choice == "3":
+        if not confirm(red(f"PERMANENTLY delete existing {dest_dir} before restoring?"), False):
+            return "cancel", None, None
+        return "delete", None, None
+    return "cancel", None, None
 
 
 def flow_jobs(store: JobStore) -> None:

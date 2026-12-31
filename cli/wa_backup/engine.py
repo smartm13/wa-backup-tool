@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -690,27 +691,24 @@ class RestoreOrchestrator:
         local_dest_dir: str,
         use_staging_adb: bool = False,
         final_whatsapp_dest: str = DEFAULT_WHATSAPP_DEST,
+        merge_strategy: str = "",
+        skip_rel_paths: Optional[set[str]] = None,
+        preloaded_manifest: Optional[dict[str, Any]] = None,
     ) -> JobRecord:
         if backup.state != "COMPLETE":
             raise ValueError(
                 f"Backup '{backup.backup_id}' is not COMPLETE (state={backup.state}) and cannot be restored."
             )
 
-        manifest_raw = provider.read_bytes(provider.join(backup.remote_folder, "manifest.json"))
-        if manifest_raw is None:
-            raise FileNotFoundError(f"manifest.json missing in backup {backup.remote_folder}")
+        if preloaded_manifest is not None:
+            manifest = preloaded_manifest
+        else:
+            manifest = load_verified_manifest(backup, provider)
 
-        if backup.manifest_sha256:
-            actual_msha = hashlib.sha256(manifest_raw).hexdigest()
-            if actual_msha.lower() != backup.manifest_sha256.lower():
-                raise ValueError(
-                    f"manifest.json SHA-256 mismatch: expected {backup.manifest_sha256}, got {actual_msha}"
-                )
-
-        manifest = json.loads(manifest_raw.decode("utf-8"))
         shards = [ShardInfo.from_dict(s) for s in manifest.get("shards", [])]
         files = [FileEntry.from_dict(f) for f in manifest.get("files", [])]
         now = utc_now_iso()
+        skip_set = set(skip_rel_paths) if skip_rel_paths else set()
 
         extra = {
             "empty_dirs": manifest.get("empty_dirs", []),
@@ -718,6 +716,8 @@ class RestoreOrchestrator:
             "final_whatsapp_dest": final_whatsapp_dest,
             "latest_msgstore": manifest.get("latest_msgstore"),
             "adb_script_path": "",
+            "merge_strategy": merge_strategy,
+            "skip_rel_paths": sorted(skip_set),
         }
 
         job = JobRecord(
@@ -741,6 +741,20 @@ class RestoreOrchestrator:
             extra_json=json.dumps(extra),
         )
         self.store.create_job(job, shards, files)
+
+        # In Merge Mode, pre-mark shards whose files are 100% skipped as DONE so we don't download them!
+        if skip_set:
+            files_by_shard: dict[int, list[FileEntry]] = {}
+            for fe in files:
+                files_by_shard.setdefault(fe.shard_index, []).append(fe)
+            for s in shards:
+                s_files = files_by_shard.get(s.index, [])
+                if s_files and all(f.rel_path in skip_set for f in s_files):
+                    self.store.mark_shard_done(job.job_id, s)
+            refreshed = self.store.get_job(job.job_id)
+            if refreshed is not None:
+                job = refreshed
+
         return job
 
     def run_job(
@@ -757,6 +771,7 @@ class RestoreOrchestrator:
             provider = build_provider(job.provider_type, job.provider_config_json)
 
         extra = json.loads(job.extra_json or "{}")
+        skip_rel_paths: set[str] = set(extra.get("skip_rel_paths") or [])
         shards_with_status = self.store.get_shards(job_id)
         total_shards = len(shards_with_status)
         job_scratch = self.scratch_root / job_id
@@ -794,6 +809,7 @@ class RestoreOrchestrator:
                         already_done_bytes=already_done_bytes,
                         start_time=start_time,
                         progress_cb=progress_cb,
+                        skip_rel_paths=skip_rel_paths,
                     )
                 else:
                     for shard, status in shards_with_status:
@@ -869,6 +885,7 @@ class RestoreOrchestrator:
                             expected_sha256=shard.sha256,
                             expected_file_hashes=expected_hashes,
                             byte_progress_cb=_on_extract_bytes,
+                            skip_rel_paths=skip_rel_paths or None,
                         )
 
                         if cleanup_after and local_tar.exists():
@@ -894,7 +911,12 @@ class RestoreOrchestrator:
                     )
 
                 all_files = self.store.get_all_files(job_id)
-                verification_report = verify_restored_files(dest_root, all_files, deep_sha256=False)
+                verification_report = verify_restored_files(
+                    dest_root,
+                    all_files,
+                    deep_sha256=False,
+                    skip_rel_paths=skip_rel_paths or None,
+                )
                 if not verification_report["ok"]:
                     raise RuntimeError(
                         f"Post-restore verification failed: {verification_report['missing_count']} missing, "
@@ -940,6 +962,7 @@ class RestoreOrchestrator:
         already_done_bytes: int,
         start_time: float,
         progress_cb: Optional[ProgressCallback],
+        skip_rel_paths: Optional[set[str]] = None,
     ) -> None:
         """Adaptive pipeline: auto-scaled parallel downloaders -> sequential verified extractor."""
         total_shards = len(shards_with_status)
@@ -1104,6 +1127,7 @@ class RestoreOrchestrator:
                         dest_root=dest_root,
                         expected_sha256=shard.sha256,
                         expected_file_hashes=expected_hashes,
+                        skip_rel_paths=skip_rel_paths or None,
                     )
                     self.store.mark_shard_done(job.job_id, shard)
                     extracted_in_session += 1
@@ -1146,16 +1170,159 @@ class RestoreOrchestrator:
             raise first_error[0]
 
 
+def load_verified_manifest(backup: BackupSummary, provider: StorageProvider) -> dict[str, Any]:
+    """Download and SHA-256 verify `manifest.json` for a completed backup."""
+    manifest_raw = provider.read_bytes(provider.join(backup.remote_folder, "manifest.json"))
+    if manifest_raw is None:
+        raise FileNotFoundError(f"manifest.json missing in backup {backup.remote_folder}")
+    if backup.manifest_sha256:
+        actual_msha = hashlib.sha256(manifest_raw).hexdigest()
+        if actual_msha.lower() != backup.manifest_sha256.lower():
+            raise ValueError(
+                f"manifest.json SHA-256 mismatch: expected {backup.manifest_sha256}, got {actual_msha}"
+            )
+    return json.loads(manifest_raw.decode("utf-8"))
+
+
+# 2-second mtime tolerance accounts for Android FUSE / FAT32 / TAR timestamp granularity
+MERGE_MTIME_TOLERANCE_NS = 2_000_000_000
+
+
+@dataclass
+class MergeImpact:
+    """Dry-run impact preview comparing an existing destination tree against a backup manifest."""
+
+    strategy: str  # "override_name" | "override_date"
+    will_add: list[str] = field(default_factory=list)
+    will_add_bytes: int = 0
+    will_override: list[str] = field(default_factory=list)
+    will_override_bytes: int = 0
+    will_skip: list[str] = field(default_factory=list)
+    will_skip_bytes: int = 0
+    skipped_newer_count: int = 0
+    skipped_identical_count: int = 0
+    untouched_existing: list[str] = field(default_factory=list)
+    untouched_existing_bytes: int = 0
+    skipped_db_files: list[str] = field(default_factory=list)
+    net_extra_bytes: int = 0
+    shards_to_download: int = 0
+    total_shards: int = 0
+
+    @property
+    def skip_rel_paths_set(self) -> set[str]:
+        return set(self.will_skip)
+
+
+def scan_existing_tree_metadata(dest_root: str | Path) -> dict[str, tuple[int, int]]:
+    """Fast metadata-only scan of an existing destination folder -> {rel_posix: (size, mtime_ns)}."""
+    root = Path(dest_root)
+    existing: dict[str, tuple[int, int]] = {}
+    if not root.is_dir():
+        return existing
+
+    root_str = str(root)
+    for dirpath, _dirnames, filenames in os.walk(root_str, followlinks=False):
+        rel_dir = os.path.relpath(dirpath, root_str)
+        rel_dir_posix = "" if rel_dir == "." else rel_dir.replace("\\", "/")
+        for fname in filenames:
+            if fname.startswith(".wa_tmp_"):
+                continue
+            full = os.path.join(dirpath, fname)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            rel_posix = f"{rel_dir_posix}/{fname}" if rel_dir_posix else fname
+            existing[rel_posix] = (st.st_size, st.st_mtime_ns)
+    return existing
+
+
+def analyze_merge_impact(
+    existing_map: dict[str, tuple[int, int]],
+    backup_files: list[FileEntry],
+    strategy: str,
+    total_shards: int = 0,
+) -> MergeImpact:
+    """
+    Compare `existing_map` (from destination) vs `backup_files` (from manifest.json)
+    under either:
+      - 'override_name': overwrite every matching path with backup's version regardless of date
+      - 'override_date': keep existing file when newer (or identical date & size); overwrite older
+    """
+    if strategy not in ("override_name", "override_date"):
+        raise ValueError(f"Unsupported merge strategy: {strategy!r}")
+
+    impact = MergeImpact(strategy=strategy, total_shards=total_shards)
+    backup_paths: set[str] = set()
+    needed_shards: set[int] = set()
+    override_delta = 0
+
+    for entry in backup_files:
+        rel = entry.rel_path
+        backup_paths.add(rel)
+        ex = existing_map.get(rel)
+        if ex is None:
+            impact.will_add.append(rel)
+            impact.will_add_bytes += entry.size
+            needed_shards.add(entry.shard_index)
+            continue
+
+        ex_size, ex_mtime_ns = ex
+        if strategy == "override_name":
+            impact.will_override.append(rel)
+            impact.will_override_bytes += entry.size
+            override_delta += max(0, entry.size - ex_size)
+            needed_shards.add(entry.shard_index)
+        else:
+            # override_date: keep existing if strictly newer, OR same timestamp (within 2s) and same size
+            diff_ns = ex_mtime_ns - entry.mtime_ns
+            if diff_ns > MERGE_MTIME_TOLERANCE_NS:
+                impact.will_skip.append(rel)
+                impact.will_skip_bytes += entry.size
+                impact.skipped_newer_count += 1
+                if rel.startswith("Databases/") or rel.startswith("Backups/"):
+                    impact.skipped_db_files.append(rel)
+            elif abs(diff_ns) <= MERGE_MTIME_TOLERANCE_NS and ex_size == entry.size:
+                impact.will_skip.append(rel)
+                impact.will_skip_bytes += entry.size
+                impact.skipped_identical_count += 1
+            else:
+                impact.will_override.append(rel)
+                impact.will_override_bytes += entry.size
+                override_delta += max(0, entry.size - ex_size)
+                needed_shards.add(entry.shard_index)
+
+    for rel, (ex_size, _ex_mtime) in existing_map.items():
+        if rel not in backup_paths:
+            impact.untouched_existing.append(rel)
+            impact.untouched_existing_bytes += ex_size
+
+    impact.will_add.sort()
+    impact.will_override.sort()
+    impact.will_skip.sort()
+    impact.untouched_existing.sort()
+    impact.skipped_db_files.sort()
+    impact.net_extra_bytes = impact.will_add_bytes + override_delta
+    impact.shards_to_download = len(needed_shards)
+    return impact
+
+
 def verify_restored_files(
     dest_root: str | Path,
     expected_files: list[FileEntry],
     deep_sha256: bool = True,
+    skip_rel_paths: Optional[set[str]] = None,
 ) -> dict[str, Any]:
-    """Verify every expected file exists at dest_root with matching size (and optional SHA-256)."""
+    """Verify every expected file exists at dest_root with matching size (and optional SHA-256).
+
+    Files in `skip_rel_paths` (preserved existing files in Merge Mode) are checked for
+    presence on disk without requiring size/hash equality against the backup copy.
+    """
     root = Path(dest_root)
     missing: list[str] = []
     mismatched: list[str] = []
     verified_bytes = 0
+    skipped_verified = 0
 
     for entry in expected_files:
         p = root / Path(*entry.rel_path.split("/"))
@@ -1163,6 +1330,10 @@ def verify_restored_files(
             missing.append(entry.rel_path)
             continue
         st_size = p.stat().st_size
+        if skip_rel_paths and entry.rel_path in skip_rel_paths:
+            skipped_verified += 1
+            verified_bytes += st_size
+            continue
         if st_size != entry.size:
             mismatched.append(f"{entry.rel_path} (size {st_size} != {entry.size})")
             continue
@@ -1177,6 +1348,7 @@ def verify_restored_files(
         "ok": not missing and not mismatched,
         "expected_files": len(expected_files),
         "verified_files": len(expected_files) - len(missing) - len(mismatched),
+        "skipped_preserved_files": skipped_verified,
         "verified_bytes": verified_bytes,
         "missing_count": len(missing),
         "mismatch_count": len(mismatched),
