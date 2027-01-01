@@ -5,6 +5,19 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+/** A Gradle property (`-PNAME=…`) or an environment variable. CI passes secrets that do not exist as "". */
+fun buildSetting(name: String): String? =
+    listOf(providers.gradleProperty(name), providers.environmentVariable(name))
+        .firstNotNullOfOrNull { setting -> setting.orNull?.takeIf { it.isNotBlank() } }
+
+fun requiredSetting(name: String): String =
+    buildSetting(name) ?: throw GradleException("WA_KEYSTORE_PATH is set, so $name is needed too.")
+
+// A wrong path must not silently produce a debug-signed release.
+val releaseKeystore: File? = buildSetting("WA_KEYSTORE_PATH")?.let { path ->
+    rootProject.file(path).also { if (!it.isFile) throw GradleException("WA_KEYSTORE_PATH is not a file: $it") }
+}
+
 android {
     namespace = "io.github.smartm13.wabackup.app"
     compileSdk = 35
@@ -13,12 +26,26 @@ android {
         applicationId = "io.github.smartm13.wabackup"
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = buildSetting("WA_VERSION_CODE")?.toInt() ?: 1
+        versionName = buildSetting("WA_VERSION_NAME") ?: "0.1.0"
+    }
+
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = requiredSetting("WA_KEYSTORE_PASSWORD")
+                keyAlias = requiredSetting("WA_KEY_ALIAS")
+                keyPassword = requiredSetting("WA_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
+            // Android refuses unsigned APKs, so without a release key this falls back to the debug key. Updates
+            // only install over an APK with the same key, and every machine has its own debug key.
+            signingConfig = signingConfigs.getByName(if (releaseKeystore != null) "release" else "debug")
             // R8 also drops the thousands of unused icons in material-icons-extended.
             isMinifyEnabled = true
             isShrinkResources = true

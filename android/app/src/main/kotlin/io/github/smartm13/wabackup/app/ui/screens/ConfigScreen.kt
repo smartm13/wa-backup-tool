@@ -15,6 +15,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.SwapHoriz
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -34,8 +35,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.smartm13.wabackup.app.BuildConfig
+import io.github.smartm13.wabackup.app.data.AppUpdater
 import io.github.smartm13.wabackup.app.data.EngineSession
+import io.github.smartm13.wabackup.app.data.UpdateStatus
 import io.github.smartm13.wabackup.app.data.VaultState
+import io.github.smartm13.wabackup.app.data.release
+import io.github.smartm13.wabackup.app.di.AppGraph
 import io.github.smartm13.wabackup.app.ui.components.ChoiceCard
 import io.github.smartm13.wabackup.app.ui.components.ConfirmDialog
 import io.github.smartm13.wabackup.app.ui.components.ConfirmationCheckbox
@@ -57,11 +63,12 @@ import io.github.smartm13.wabackup.app.ui.formatTimestamp
 import io.github.smartm13.wabackup.app.ui.providerLabel
 import io.github.smartm13.wabackup.format.ConfigBundle
 import io.github.smartm13.wabackup.format.DriveCredentials
+import io.github.smartm13.wabackup.format.formatBytes
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 
 @Composable
-fun ConfigScreen(session: EngineSession) {
+fun ConfigScreen(graph: AppGraph, session: EngineSession) {
     val viewModel = screenViewModel { ConfigViewModel(session) }
     val state by viewModel.state.collectAsStateWithLifecycle()
     val vault by session.vault.state.collectAsStateWithLifecycle()
@@ -71,6 +78,7 @@ fun ConfigScreen(session: EngineSession) {
         TransferSetupCard(viewModel, state, vault)
         DriveCard(viewModel, state, vault)
         SavedStateCard(session, viewModel, state, vault)
+        AppUpdatesCard(graph)
     }
 }
 
@@ -593,12 +601,12 @@ private fun SignInDialog(
     )
 }
 
-private fun openInBrowser(context: Context, url: String) {
+private fun openInBrowser(context: Context, url: String, clipLabel: String = "Google sign-in address") {
     try {
         CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(context, url.toUri())
     } catch (_: ActivityNotFoundException) {
-        // No browser here: the address can still be opened on another device and pasted back.
-        copyToClipboard(context, "Google sign-in address", url)
+        // No browser here: the address can still be opened on another device (and, for a sign-in, pasted back).
+        copyToClipboard(context, clipLabel, url)
     }
 }
 
@@ -644,4 +652,61 @@ private fun SavedStateCard(session: EngineSession, viewModel: ConfigViewModel, s
                 "Deleting the folder removes all of this, but not your backups.",
         )
     }
+}
+
+// ---------------------------------------------------------------------- updates
+
+@Composable
+private fun AppUpdatesCard(graph: AppGraph) {
+    val context = LocalContext.current
+    val updater = graph.appUpdater
+    val status by updater.status.collectAsStateWithLifecycle()
+
+    SectionCard(title = "App & updates", icon = Icons.Outlined.SystemUpdate, trailing = { UpdateStatusPill(status) }) {
+        MetricRow("Installed version", "v${BuildConfig.VERSION_NAME}")
+        status.release?.let { release ->
+            MetricRow("New version", "v${release.versionName}, ${formatBytes(release.apkSizeBytes)}")
+            val notes = remember(release) { previewOf(release.releaseNotes) }
+            if (notes.isNotEmpty()) {
+                Text("What's new", style = MaterialTheme.typography.titleSmall)
+                SupportingText(notes)
+            }
+            if (release.checksumUrl == null) {
+                SupportingText("This release has no checksum. Android still checks that it is signed with the same key as this app.")
+            }
+        }
+        UpdateActions(graph, status)
+        (status as? UpdateStatus.Failed)?.let { Notice(it.message, Tone.ERROR, title = "Could not check for updates") }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SecondaryButton(
+                "Check for updates",
+                onClick = updater::checkNow,
+                enabled = status !is UpdateStatus.Checking && status !is UpdateStatus.Downloading,
+            )
+            TextButton(onClick = { openInBrowser(context, AppUpdater.RELEASES_URL, "WA Backup Tool releases") }) {
+                Text("Open Releases on GitHub")
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateStatusPill(status: UpdateStatus) = when (status) {
+    UpdateStatus.Idle -> StatusPill("Not checked", Tone.NEUTRAL)
+    UpdateStatus.Checking -> StatusPill("Checking…", Tone.ACTIVE)
+    UpdateStatus.UpToDate -> StatusPill("Up to date", Tone.VERIFIED)
+    is UpdateStatus.Available -> StatusPill("v${status.info.versionName} available", Tone.ACTIVE)
+    is UpdateStatus.Downloading -> StatusPill("Downloading…", Tone.ACTIVE)
+    is UpdateStatus.ReadyToInstall -> StatusPill("v${status.info.versionName} ready", Tone.VERIFIED)
+    is UpdateStatus.Failed -> StatusPill("Check failed", Tone.ERROR)
+}
+
+private const val NOTES_PREVIEW_LINES = 6
+
+/** The first lines of Markdown release notes, without the markup that would only be noise here. */
+private fun previewOf(markdown: String): String {
+    val lines = markdown.lines()
+        .map { it.trim().trimStart('#').replace("**", "").replace("`", "").trim() }
+        .filter { it.isNotEmpty() }
+    return lines.take(NOTES_PREVIEW_LINES).joinToString("\n") + if (lines.size > NOTES_PREVIEW_LINES) "\n…" else ""
 }

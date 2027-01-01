@@ -1,0 +1,151 @@
+name: Release Android APK & Checksums
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag & version metadata
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${VERSION%%-*}"
+          MAJOR="${MAJOR:-0}"
+          MINOR="${MINOR:-1}"
+          PATCH="${PATCH:-0}"
+          VERSION_CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+          if [[ "${VERSION_CODE}" -lt 1 ]]; then VERSION_CODE=1; fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "Releasing tag=${TAG}, versionName=${VERSION}, versionCode=${VERSION_CODE}"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Python CLI unit tests
+        run: PYTHONPATH=cli python3 -m unittest discover -s cli/tests -v
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android 35 platform & build-tools
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Ensure gradlew is executable
+        run: chmod +x android/gradlew
+
+      - name: Run Kotlin core & Python CLI <-> Kotlin interop tests
+        working-directory: android
+        env:
+          WA_BACKUP_REQUIRE_PYTHON: "1"
+        run: ./gradlew :core:format:test :core:engine:test --stacktrace
+
+      - name: Prepare signing keystore (if configured in repository secrets)
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -n "${KEYSTORE_B64}" ]]; then
+            echo "${KEYSTORE_B64}" | base64 -d > "${RUNNER_TEMP}/release.keystore"
+            echo "keystore_path=${RUNNER_TEMP}/release.keystore" >> "$GITHUB_OUTPUT"
+            echo "signed_mode=release-keystore" >> "$GITHUB_OUTPUT"
+          else
+            echo "keystore_path=" >> "$GITHUB_OUTPUT"
+            echo "signed_mode=debug-fallback" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build minified Release APK & run Android Lint
+        working-directory: android
+        env:
+          WA_VERSION_NAME: ${{ steps.meta.outputs.version }}
+          WA_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          WA_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          WA_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          WA_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          WA_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew :app:lintDebug :app:assembleRelease --stacktrace
+
+      - name: Package APK & SHA256SUMS.txt
+        run: |
+          mkdir -p release-dist
+          SRC_APK="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          if [[ -z "${SRC_APK}" ]]; then
+            echo "No release APK produced!" >&2
+            exit 1
+          fi
+          APK_NAME="wa-backup-tool-${{ steps.meta.outputs.tag }}-android.apk"
+          cp "${SRC_APK}" "release-dist/${APK_NAME}"
+          (cd release-dist && sha256sum "${APK_NAME}" > SHA256SUMS.txt)
+          cat release-dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "WA Backup Tool ${{ steps.meta.outputs.tag }}"
+          generate_release_notes: true
+          body: |
+            ## WA Backup Tool `${{ steps.meta.outputs.tag }}`
+
+            Lossless, resumable WhatsApp local folder backup & migration utility — available as both a **Native Android APK** and a **Termux CLI** sharing the exact same v1 backup format (`spec/BACKUP_FORMAT_V1.md`) and `.wacfg` / `WABCFG1:` encrypted config portability.
+
+            ### Option A — Native Android APK (Android 11–16)
+            1. Download **`wa-backup-tool-${{ steps.meta.outputs.tag }}-android.apk`** from **Assets** below and install on your phone.
+            2. Grant **All Files Access** on the Home screen.
+            3. Import your Google Drive setup from the CLI (or another phone) via **Config → Import** (`.wacfg` file or `WABCFG1:...` code), or sign in directly with your Google Cloud Desktop OAuth credentials.
+            4. Your config, encrypted auth vault, and job ledger persist at `/sdcard/Documents/WABackupTool/` so you can safely uninstall the app after migration and reinstall anytime in the future.
+            5. Future updates can be installed directly inside the app via **Config → App & updates** (verified against `SHA256SUMS.txt`).
+
+            ### Option B — Termux CLI (Android / Linux / macOS)
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/smartm13/wa-backup-tool/main/install.sh | bash
+            ```
+
+            ### Verify APK Integrity
+            Check `SHA256SUMS.txt` in Assets below:
+            ```bash
+            sha256sum -c SHA256SUMS.txt
+            ```
+          files: |
+            release-dist/*.apk
+            release-dist/SHA256SUMS.txt

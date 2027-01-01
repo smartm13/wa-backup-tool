@@ -128,7 +128,7 @@ fun AppNavHost(graph: AppGraph, requestedRoute: String?, onRouteOpened: () -> Un
             }
             composable(Routes.CONFIG) {
                 WithSession(graph, "Config", onBack = { nav.openTab(Routes.HOME) }) { session ->
-                    ConfigScreen(session)
+                    ConfigScreen(graph, session)
                 }
             }
             composable(Routes.BACKUP) {

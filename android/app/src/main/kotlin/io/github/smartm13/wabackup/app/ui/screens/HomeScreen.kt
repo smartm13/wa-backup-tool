@@ -12,6 +12,7 @@ import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Storage
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -36,6 +37,7 @@ import io.github.smartm13.wabackup.app.data.EngineSession
 import io.github.smartm13.wabackup.app.data.EngineState
 import io.github.smartm13.wabackup.app.data.PriorSetup
 import io.github.smartm13.wabackup.app.data.VaultState
+import io.github.smartm13.wabackup.app.data.release
 import io.github.smartm13.wabackup.app.di.AppGraph
 import io.github.smartm13.wabackup.app.ui.components.ActiveJobHero
 import io.github.smartm13.wabackup.app.ui.components.JobCard
@@ -80,6 +82,7 @@ fun HomeScreen(
                 SavedStateNotices(graph, session, onOpenConfig)
                 CurrentJobCard(graph, session, onOpenJob)
             }
+            UpdateCard(graph)
             QuickAction(
                 title = "Back up this phone",
                 text = "Copy WhatsApp chats and media to Google Drive or another drive.",
@@ -196,6 +199,16 @@ private fun CurrentJobCard(graph: AppGraph, session: EngineSession, onOpenJob: (
             ResumeButton(graph, session, resumable.jobId)
             SecondaryButton("View transfer", onClick = { onOpenJob(resumable.jobId) })
         }
+    }
+}
+
+/** Only there when a new version can be installed. Everything else about updates is in Config. */
+@Composable
+private fun UpdateCard(graph: AppGraph) {
+    val status by graph.appUpdater.status.collectAsStateWithLifecycle()
+    val release = status.release ?: return
+    SectionCard(title = "Update available: v${release.versionName}", icon = Icons.Outlined.SystemUpdate) {
+        UpdateActions(graph, status)
     }
 }
 

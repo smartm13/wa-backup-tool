@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.core.content.edit
 import io.github.smartm13.wabackup.app.data.AndroidPlatformInfo
 import io.github.smartm13.wabackup.app.data.AndroidSqlDriver
+import io.github.smartm13.wabackup.app.data.AppUpdater
 import io.github.smartm13.wabackup.app.data.CredentialVault
 import io.github.smartm13.wabackup.app.data.DriveSignIn
 import io.github.smartm13.wabackup.app.data.DriveSignInAttempt
@@ -89,6 +90,7 @@ class AppGraph(private val app: Application) {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val permissions = PermissionHelper(app)
     val transfers = TransferController(app, appScope)
+    val appUpdater = AppUpdater(app, appScope).apply { checkSilently() }
 
     private val _engine = MutableStateFlow<EngineState>(EngineState.NeedsPermission)
     val engine: StateFlow<EngineState> = _engine.asStateFlow()
